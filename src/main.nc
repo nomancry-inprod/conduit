@@ -14,7 +14,7 @@ import cluster
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.3.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v0.4.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
@@ -722,4 +722,150 @@ pub fn test_v03_http_cluster_and_priority_routes()
     assert(str_contains(l2_r.response, "429 Too Many Requests"))
     assert(str_contains(met_r.response, "conduit_jobs_throttled_total 1"))
     assert(str_contains(met_r.response, "conduit_leases_extended_total 1"))
+}
+
+pub fn test_dag_dependencies_unlock_and_persist()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_dag_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    // Diamond DAG: job_1 (extract) -> job_2 (tx_a), job_3 (tx_b) -> job_4 (load)
+    let e1: EnqueueOutcome = conduit_enqueue_dag(b, "etl", "pipe", "extract", 5, 0, 3, "", "")
+    b = e1.broker
+    let e2: EnqueueOutcome = conduit_enqueue_dag(b, "etl", "pipe", "tx_a", 5, 0, 3, "", e1.job_id)
+    b = e2.broker
+    let e3: EnqueueOutcome = conduit_enqueue_dag(b, "etl", "pipe", "tx_b", 5, 0, 3, "", e1.job_id)
+    b = e3.broker
+    let parents_load: str = str_concat(str_concat(e2.job_id, ","), e3.job_id)
+    let e4: EnqueueOutcome = conduit_enqueue_dag(b, "etl", "pipe", "load", 9, 0, 3, "", parents_load)
+    b = e4.broker
+
+    // Compact + reopen from snapshot to prove JDEP persists across compaction
+    b = conduit_compact(b).unwrap_or(b)
+    b = conduit_open(dir).unwrap_or(b)
+
+    // Only job_1 is eligible despite job_4 having priority 9!
+    let l1: LeaseOutcome = conduit_lease_open(b, "etl", "pipe", "w1", 5000)
+    b = l1.broker
+    assert(l1.info.found && str_eq(l1.info.job_id, e1.job_id))
+    let l_blocked: LeaseOutcome = conduit_lease_open(b, "etl", "pipe", "w2", 5000)
+    b = l_blocked.broker
+    assert(!l_blocked.info.found)
+
+    // Ack job_1 -> unlocks job_2 and job_3 (job_4 still blocked!)
+    let ls1: DeliveryLease = conduit_lease_begin("etl", l1.info)
+    b = conduit_ack(b, ls1).unwrap_or(b)
+
+    let l2: LeaseOutcome = conduit_lease_open(b, "etl", "pipe", "w1", 5000)
+    b = l2.broker
+    assert(l2.info.found && str_eq(l2.info.job_id, e2.job_id))
+    let ls2: DeliveryLease = conduit_lease_begin("etl", l2.info)
+    b = conduit_ack(b, ls2).unwrap_or(b)
+
+    // job_4 still blocked waiting on job_3
+    let l3: LeaseOutcome = conduit_lease_open(b, "etl", "pipe", "w1", 5000)
+    b = l3.broker
+    assert(l3.info.found && str_eq(l3.info.job_id, e3.job_id))
+    let ls3: DeliveryLease = conduit_lease_begin("etl", l3.info)
+    b = conduit_ack(b, ls3).unwrap_or(b)
+
+    // Now BOTH parents are done -> job_4 (priority 9) unlocks!
+    let l4: LeaseOutcome = conduit_lease_open(b, "etl", "pipe", "w1", 5000)
+    b = l4.broker
+    assert(l4.info.found && str_eq(l4.info.job_id, e4.job_id))
+    assert(str_eq(l4.info.payload, "load"))
+    let ls4: DeliveryLease = conduit_lease_begin("etl", l4.info)
+    b = conduit_ack(b, ls4).unwrap_or(b)
+}
+
+pub fn test_dag_parent_dlq_blocking_and_status()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_dagdlq_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let p: EnqueueOutcome = conduit_enqueue_dag(b, "fin", "settle", "step1", 5, 0, 1, "", "")
+    b = p.broker
+    let ch: EnqueueOutcome = conduit_enqueue_dag(b, "fin", "settle", "step2", 5, 0, 3, "", p.job_id)
+    b = ch.broker
+
+    // Fail parent into DLQ
+    let lp: LeaseOutcome = conduit_lease_open(b, "fin", "settle", "w1", 5000)
+    b = lp.broker
+    let lsp: DeliveryLease = conduit_lease_begin("fin", lp.info)
+    b = conduit_nack(b, lsp, "gateway_timeout", 0).unwrap_or(b)
+
+    // Child status must show satisfied=false and parent in failed_parents
+    let st_fail: str = conduit_dag_status_json(b, "fin", "settle", ch.job_id)
+    assert(str_contains(st_fail, "\"satisfied\":false"))
+    assert(str_contains(st_fail, "\"failed_parents\":[\"job_1\"]"))
+
+    // Replay parent from DLQ, ack it -> child unlocks!
+    b = conduit_dlq_replay(b, "fin", "settle", p.job_id).unwrap_or(b)
+    let lp2: LeaseOutcome = conduit_lease_open(b, "fin", "settle", "w1", 5000)
+    b = lp2.broker
+    assert(str_eq(lp2.info.job_id, p.job_id))
+    let lsp2: DeliveryLease = conduit_lease_begin("fin", lp2.info)
+    b = conduit_ack(b, lsp2).unwrap_or(b)
+
+    let st_ok: str = conduit_dag_status_json(b, "fin", "settle", ch.job_id)
+    assert(str_contains(st_ok, "\"satisfied\":true"))
+    let lc: LeaseOutcome = conduit_lease_open(b, "fin", "settle", "w1", 5000)
+    b = lc.broker
+    assert(lc.info.found && str_eq(lc.info.job_id, ch.job_id))
+    let lsc: DeliveryLease = conduit_lease_begin("fin", lc.info)
+    b = conduit_ack(b, lsc).unwrap_or(b)
+}
+
+pub fn test_ui_console_html_and_dag_http_routes()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_ui_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let ui_r: HttpDispatchResult = conduit_http_dispatch_auth(b, "GET /ui HTTP/1.1\r\nHost: localhost\r\n\r\n", "secret_tok")
+    b = ui_r.broker
+    assert(str_contains(ui_r.response, "200 OK"))
+    assert(str_contains(ui_r.response, "text/html"))
+    assert(str_contains(ui_r.response, "Conduit Broker Console"))
+
+    let e1: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/wf/enqueue HTTP/1.1\r\nHost: localhost\r\n\r\nparent")
+    b = e1.broker
+    let e2: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/wf/enqueue?depends_on=job_1 HTTP/1.1\r\nHost: localhost\r\n\r\nchild")
+    b = e2.broker
+    assert(str_contains(e2.response, "200 OK"))
+
+    let dag_r: HttpDispatchResult = conduit_http_dispatch(b, "GET /queues/wf/dag/job_2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = dag_r.broker
+    assert(str_contains(dag_r.response, "200 OK"))
+    assert(str_contains(dag_r.response, "\"satisfied\":false"))
+    assert(str_contains(dag_r.response, "\"pending_parents\":[\"job_1\"]"))
+}
+
+pub fn test_client_sdk_dag_workflow_end_to_end()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_sdkdag_", i64_to_str(clock_now_ns()))
+    let mut c: ConduitClient = client_open(dir, "acme").unwrap_or(ConduitClient { tenant: "acme", broker: conduit_empty_broker(dir) })
+
+    let r1: ClientEnqueueResult = client_enqueue_dag(c, "build", "compile", 5, 0, 3, "", "")
+    c = r1.client
+    let r2: ClientEnqueueResult = client_enqueue_dag(c, "build", "deploy", 9, 0, 3, "", r1.job_id)
+    c = r2.client
+
+    assert(str_contains(client_dag_status(c, "build", r2.job_id), "\"satisfied\":false"))
+
+    let l1: ClientLeaseResult = client_lease(c, "build", "ci_w1", 5000)
+    c = l1.client
+    assert(str_eq(l1.info.job_id, r1.job_id))
+    let ls1: DeliveryLease = client_begin_lease(c, l1.info)
+    c = client_ack(c, ls1).unwrap_or(c)
+
+    assert(str_contains(client_dag_status(c, "build", r2.job_id), "\"satisfied\":true"))
+    let l2: ClientLeaseResult = client_lease(c, "build", "ci_w1", 5000)
+    c = l2.client
+    assert(str_eq(l2.info.job_id, r2.job_id))
+    let ls2: DeliveryLease = client_begin_lease(c, l2.info)
+    c = client_ack(c, ls2).unwrap_or(c)
 }

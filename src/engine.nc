@@ -63,6 +63,7 @@ pub fn clamp_priority(p: i64) -> i64 {
 pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
     let empty_jobs: map[str, str] = map[str, str]()
     let empty_pri: map[str, i64] = map[str, i64]()
+    let empty_deps: map[str, str] = map[str, str]()
     let empty_rl: map[str, i64] = map[str, i64]()
     let empty_ws: map[str, i64] = map[str, i64]()
     let empty_wc: map[str, i64] = map[str, i64]()
@@ -83,6 +84,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         jobs: empty_jobs,
         job_ids_nl: "",
         job_priorities: empty_pri,
+        job_deps: empty_deps,
         queue_rate_limits: empty_rl,
         queue_rate_keys_nl: "",
         queue_window_sec: empty_ws,
@@ -116,6 +118,142 @@ pub fn conduit_with_cluster(b_in: ConduitBroker, node_id: str, peers_csv: str) -
     let mut b: ConduitBroker = b_in
     b.cluster = cluster_init(node_id, peers_csv)
     return b
+}
+
+pub fn normalize_deps_csv(deps_csv: str, self_id: str) -> res[str, str] {
+    let trimmed: str = str_trim(deps_csv)
+    if str_len(trimmed) == 0 {
+        return Ok("")
+    }
+    let mut out: str = ""
+    let total: i64 = str_len(trimmed)
+    let mut pos: i64 = 0
+    while pos < total {
+        let comma: i64 = find_char(trimmed, ",", pos)
+        let mut end: i64 = total
+        if comma >= 0 { end = comma }
+        let dep: str = str_trim(str_slice(trimmed, pos, end))
+        if str_len(dep) > 0 {
+            if !is_safe_ident(dep) {
+                return Err(str_concat("invalid dependency job_id: ", dep))
+            }
+            if str_eq(dep, self_id) {
+                return Err("job cannot depend on itself")
+            }
+            if str_len(out) > 0 {
+                out = str_concat(out, ",")
+            }
+            out = str_concat(out, dep)
+        }
+        if comma < 0 { return Ok(out) }
+        pos = comma + 1
+    }
+    return Ok(out)
+}
+
+pub fn dag_deps_satisfied(b: ConduitBroker, tenant: str, queue: str, deps_csv: str) -> bool {
+    let total: i64 = str_len(deps_csv)
+    if total == 0 {
+        return true
+    }
+    let t: str = norm_tenant(tenant)
+    let mut pos: i64 = 0
+    while pos < total {
+        let comma: i64 = find_char(deps_csv, ",", pos)
+        let mut end: i64 = total
+        if comma >= 0 { end = comma }
+        let dep: str = str_trim(str_slice(deps_csv, pos, end))
+        if str_len(dep) > 0 {
+            let pkey: str = scoped_job_key(t, queue, dep)
+            let prec: opt[str] = b.jobs.get(pkey)
+            match prec {
+                None => return false,
+                Some(r) => {
+                    if !str_eq(job_field_state(r), "done") {
+                        return false
+                    }
+                }
+            }
+        }
+        if comma < 0 { return true }
+        pos = comma + 1
+    }
+    return true
+}
+
+pub fn conduit_dag_status_json(b: ConduitBroker, tenant: str, queue: str, job_id: str) -> str {
+    let t: str = norm_tenant(tenant)
+    let jkey: str = scoped_job_key(t, queue, job_id)
+    let rec_opt: opt[str] = b.jobs.get(jkey)
+    match rec_opt {
+        None => return "{\"ok\":false,\"error\":\"job not found\"}",
+        Some(rec) => {
+            let st: str = job_field_state(rec)
+            let deps_csv: str = b.job_deps.get(jkey).unwrap_or("")
+            let sat: bool = dag_deps_satisfied(b, t, queue, deps_csv)
+            let mut deps_arr: str = "["
+            let mut pend_arr: str = "["
+            let mut fail_arr: str = "["
+            let mut d_first: bool = true
+            let mut p_first: bool = true
+            let mut f_first: bool = true
+            let total: i64 = str_len(deps_csv)
+            let mut pos: i64 = 0
+            while pos < total {
+                let comma: i64 = find_char(deps_csv, ",", pos)
+                let mut end: i64 = total
+                if comma >= 0 { end = comma }
+                let dep: str = str_trim(str_slice(deps_csv, pos, end))
+                if str_len(dep) > 0 {
+                    if !d_first { deps_arr = str_concat(deps_arr, ",") }
+                    d_first = false
+                    deps_arr = str_concat(deps_arr, json_quote(dep))
+                    let pkey: str = scoped_job_key(t, queue, dep)
+                    let prec: opt[str] = b.jobs.get(pkey)
+                    match prec {
+                        None => {
+                            if !p_first { pend_arr = str_concat(pend_arr, ",") }
+                            p_first = false
+                            pend_arr = str_concat(pend_arr, json_quote(dep))
+                        }
+                        Some(pr) => {
+                            let pst: str = job_field_state(pr)
+                            if str_eq(pst, "dlq") {
+                                if !f_first { fail_arr = str_concat(fail_arr, ",") }
+                                f_first = false
+                                fail_arr = str_concat(fail_arr, json_quote(dep))
+                            } else {
+                                if !str_eq(pst, "done") {
+                                    if !p_first { pend_arr = str_concat(pend_arr, ",") }
+                                    p_first = false
+                                    pend_arr = str_concat(pend_arr, json_quote(dep))
+                                }
+                            }
+                        }
+                    }
+                }
+                if comma < 0 { pos = total } else { pos = comma + 1 }
+            }
+            deps_arr = str_concat(deps_arr, "]")
+            pend_arr = str_concat(pend_arr, "]")
+            fail_arr = str_concat(fail_arr, "]")
+            let mut j: str = "{\"ok\":true,\"job_id\":"
+            j = str_concat(j, json_quote(job_id))
+            j = str_concat(j, ",\"state\":")
+            j = str_concat(j, json_quote(st))
+            j = str_concat(j, ",\"satisfied\":")
+            j = str_concat(j, json_encode_bool(sat))
+            j = str_concat(j, ",\"deps\":")
+            j = str_concat(j, deps_arr)
+            j = str_concat(j, ",\"pending_parents\":")
+            j = str_concat(j, pend_arr)
+            j = str_concat(j, ",\"failed_parents\":")
+            j = str_concat(j, fail_arr)
+            j = str_concat(j, "}")
+            return j
+        }
+    }
+    return "{\"ok\":false,\"error\":\"unreachable\"}"
 }
 
 pub fn pack_job(
@@ -300,6 +438,12 @@ pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {
         let mut pm: map[str, i64] = b.job_priorities
         pm.set(jkey, pri)
         b.job_priorities = pm
+        let deps_s: str = field_at(f.meta, "|", 4)
+        if str_len(deps_s) > 0 {
+            let mut dm: map[str, str] = b.job_deps
+            dm.set(jkey, deps_s)
+            b.job_deps = dm
+        }
         b.job_ids_nl = nl_add_unique(b.job_ids_nl, jkey)
         if str_len(idem) > 0 {
             let ikey: str = scoped_idem_key(f.tenant, f.queue, idem)
@@ -599,6 +743,11 @@ pub fn load_snapshot_buf(b_in: ConduitBroker, buf: str) -> res[ConduitBroker, st
             b.queue_rate_limits = rlm
             b.queue_rate_keys_nl = nl_add_unique(b.queue_rate_keys_nl, key)
         }
+        if str_eq(kind, "JDEP") {
+            let mut dm: map[str, str] = b.job_deps
+            dm.set(key, val)
+            b.job_deps = dm
+        }
         pos = p_nl + 1
     }
     return Ok(b)
@@ -734,7 +883,7 @@ pub fn append_op(
     return Err("unreachable")
 }
 
-pub fn conduit_enqueue_priority(
+pub fn conduit_enqueue_dag(
     b_in: ConduitBroker,
     tenant: str,
     queue: str,
@@ -742,7 +891,8 @@ pub fn conduit_enqueue_priority(
     priority: i64,
     delay_ms: i64,
     max_retries: i64,
-    idem_key: str
+    idem_key: str,
+    deps_csv: str
 ) -> EnqueueOutcome
     uses [FS.Read, FS.Write, Clock]
 {
@@ -760,6 +910,13 @@ pub fn conduit_enqueue_priority(
             None => {}
         }
     }
+    let jid: str = str_concat("job_", i64_to_str(b_in.next_job_num))
+    let norm_d: res[str, str] = normalize_deps_csv(deps_csv, jid)
+    let mut clean_deps: str = ""
+    match norm_d {
+        Err(de) => return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: de },
+        Ok(cd) => { clean_deps = cd }
+    }
     let mut retries: i64 = max_retries
     if retries <= 0 {
         retries = 3
@@ -771,7 +928,6 @@ pub fn conduit_enqueue_priority(
     let pri: i64 = clamp_priority(priority)
     let now_ms: i64 = clock_now_ms()
     let avail_at: i64 = now_ms + dms
-    let jid: str = str_concat("job_", i64_to_str(b_in.next_job_num))
     let mut meta: str = i64_to_str(avail_at)
     meta = str_concat(meta, "|")
     meta = str_concat(meta, i64_to_str(retries))
@@ -779,6 +935,10 @@ pub fn conduit_enqueue_priority(
     meta = str_concat(meta, idem_key)
     meta = str_concat(meta, "|")
     meta = str_concat(meta, i64_to_str(pri))
+    if str_len(clean_deps) > 0 {
+        meta = str_concat(meta, "|")
+        meta = str_concat(meta, clean_deps)
+    }
 
     let ap: res[ConduitBroker, str] = append_op(b_in, "ENQ", t, queue, jid, payload, meta)
     match ap {
@@ -786,6 +946,21 @@ pub fn conduit_enqueue_priority(
         Err(e) => return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: e },
     }
     return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: "unreachable" }
+}
+
+pub fn conduit_enqueue_priority(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue: str,
+    payload: str,
+    priority: i64,
+    delay_ms: i64,
+    max_retries: i64,
+    idem_key: str
+) -> EnqueueOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    return conduit_enqueue_dag(b_in, tenant, queue, payload, priority, delay_ms, max_retries, idem_key, "")
 }
 
 pub fn conduit_enqueue(
@@ -864,7 +1039,9 @@ pub fn conduit_lease_open(
                     let st: str = job_field_state(rec)
                     let avail: i64 = job_field_available_at(rec)
                     let luntil: i64 = job_field_lease_until(rec)
-                    let is_ready: bool = str_eq(st, "ready") && avail <= now_ms
+                    let deps_csv: str = b.job_deps.get(jkey).unwrap_or("")
+                    let deps_ok: bool = dag_deps_satisfied(b, t, queue, deps_csv)
+                    let is_ready: bool = str_eq(st, "ready") && avail <= now_ms && deps_ok
                     let is_expired_lease: bool = str_eq(st, "leased") && luntil > 0 && luntil <= now_ms
                     if is_ready || is_expired_lease {
                         let pri: i64 = b.job_priorities.get(jkey).unwrap_or(5)
@@ -1534,6 +1711,10 @@ pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
         let pri: i64 = b.job_priorities.get(jkey).unwrap_or(5)
         if pri != 5 {
             snap = str_concat(snap, snap_encode_entry("JPRI", jkey, i64_to_str(pri)))
+        }
+        let dep_v: str = b.job_deps.get(jkey).unwrap_or("")
+        if str_len(dep_v) > 0 {
+            snap = str_concat(snap, snap_encode_entry("JDEP", jkey, dep_v))
         }
         pi = pi + 1
     }
