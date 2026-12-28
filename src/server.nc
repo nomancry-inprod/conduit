@@ -4,6 +4,7 @@ import types
 import merkle
 import engine
 import cql
+import cluster
 
 // Conduit Live HTTP/1.1 TCP Server.
 // Zero external dependencies; validates paths, exposes Prometheus /metrics,
@@ -29,6 +30,8 @@ pub fn http_extract_body(raw_req: str) -> str {
 pub fn http_resp(status: i64, content_type: str, body: str) -> str {
     let mut reason: str = http_status_reason(status)
     if status == 409 { reason = "Conflict" }
+    if status == 429 { reason = "Too Many Requests" }
+    if status == 503 { reason = "Service Unavailable" }
     let mut r: str = "HTTP/1.1 "
     r = str_concat(r, i64_to_str(status))
     r = str_concat(r, " ")
@@ -43,6 +46,14 @@ pub fn http_resp(status: i64, content_type: str, body: str) -> str {
 
 pub fn http_json_resp(status: i64, body: str) -> str {
     return http_resp(status, "application/json", body)
+}
+
+pub fn http_parse_raw_target(raw_req: str) -> str {
+    let sp1: i64 = find_char(raw_req, " ", 0)
+    if sp1 < 0 { return "" }
+    let sp2: i64 = find_char(raw_req, " ", sp1 + 1)
+    if sp2 < 0 { return "" }
+    return str_slice(raw_req, sp1 + 1, sp2)
 }
 
 pub fn strip_query_string(path: str) -> str {
@@ -120,7 +131,7 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
     uses [FS.Read, FS.Write, Clock]
 {
     let method: str = http_parse_method(raw_req)
-    let raw_path: str = http_parse_path(raw_req)
+    let raw_path: str = http_parse_raw_target(raw_req)
     if str_contains(raw_path, "..") || str_contains(raw_path, "\\") {
         return HttpDispatchResult {
             broker: b_in,
@@ -137,7 +148,7 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         }
         return HttpDispatchResult {
             broker: b_in,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.2.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.3.0\"}"),
         }
     }
 
@@ -168,6 +179,51 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
             }
         }
         return HttpDispatchResult { broker: b_in, response: http_json_resp(405, "{\"ok\":false,\"error\":\"method not allowed\"}") }
+    }
+
+    if str_eq(path, "/cluster/status") && str_eq(method, "GET") {
+        return HttpDispatchResult {
+            broker: b_in,
+            response: http_json_resp(200, cluster_status_json(b_in.cluster)),
+        }
+    }
+
+    if str_eq(path, "/cluster/election") && str_eq(method, "POST") {
+        let cand: str = extract_query_param(raw_path, "candidate", "")
+        if str_len(cand) == 0 {
+            let mut b: ConduitBroker = b_in
+            b.cluster = cluster_start_election(b.cluster)
+            return HttpDispatchResult { broker: b, response: http_json_resp(200, cluster_status_json(b.cluster)) }
+        }
+        let req_term: i64 = parse_i64(extract_query_param(raw_path, "term", "1"))
+        let last_seq: i64 = parse_i64(extract_query_param(raw_path, "last_seq", "0"))
+        let vr: VoteReply = cluster_handle_vote_request(b_in.cluster, cand, req_term, last_seq, b_in.seq)
+        let mut b: ConduitBroker = b_in
+        b.cluster = vr.node
+        let mut j: str = "{\"ok\":true,\"granted\":"
+        j = str_concat(j, json_encode_bool(vr.granted))
+        j = str_concat(j, ",\"term\":")
+        j = str_concat(j, i64_to_str(vr.term))
+        j = str_concat(j, ",\"reason\":")
+        j = str_concat(j, json_quote(vr.reason))
+        j = str_concat(j, "}")
+        return HttpDispatchResult { broker: b, response: http_json_resp(200, j) }
+    }
+
+    if str_eq(path, "/cluster/stepdown") && str_eq(method, "POST") {
+        let new_term: i64 = parse_i64(extract_query_param(raw_path, "term", "0"))
+        let new_leader: str = extract_query_param(raw_path, "leader", "")
+        let mut b: ConduitBroker = b_in
+        b.cluster = cluster_stepdown(b.cluster, new_term, new_leader)
+        return HttpDispatchResult { broker: b, response: http_json_resp(200, cluster_status_json(b.cluster)) }
+    }
+
+    if str_eq(path, "/cluster/ack") && str_eq(method, "POST") {
+        let peer: str = extract_query_param(raw_path, "peer", "")
+        let pseq: i64 = parse_i64(extract_query_param(raw_path, "seq", "0"))
+        let mut b: ConduitBroker = b_in
+        b.cluster = cluster_ack_replica(b.cluster, peer, pseq, b.seq)
+        return HttpDispatchResult { broker: b, response: http_json_resp(200, cluster_status_json(b.cluster)) }
     }
 
     if str_eq(path, "/metrics") && str_eq(method, "GET") {
@@ -213,10 +269,11 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         let action: str = str_slice(rest, slash + 1, str_len(rest))
 
         if str_eq(action, "enqueue") && str_eq(method, "POST") {
+            let priority: i64 = clamp_priority(parse_i64(extract_query_param(raw_path, "priority", "5")))
             let delay_ms: i64 = parse_i64(extract_query_param(raw_path, "delay_ms", "0"))
             let retries: i64 = parse_i64(extract_query_param(raw_path, "retries", "3"))
             let idem: str = extract_query_param(raw_path, "idem", "")
-            let enq: EnqueueOutcome = conduit_enqueue(b_in, tenant, queue, body, delay_ms, retries, idem)
+            let enq: EnqueueOutcome = conduit_enqueue_priority(b_in, tenant, queue, body, priority, delay_ms, retries, idem)
             if str_len(enq.err) > 0 {
                 return HttpDispatchResult { broker: enq.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(enq.err)), "}")) }
             }
@@ -239,6 +296,35 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         if str_eq(action, "dlq") && str_eq(method, "GET") {
             let out: CqlExecResult = conduit_exec_cql(b_in, tenant, str_concat("DLQ LIST ", queue))
             return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+        }
+
+        if str_eq(action, "dlq/replay") && str_eq(method, "POST") {
+            let lim: i64 = parse_i64(extract_query_param(raw_path, "limit", "0"))
+            let bo: DlqReplayBatchOutcome = conduit_dlq_replay_all(b_in, tenant, queue, lim)
+            if str_len(bo.err) > 0 {
+                return HttpDispatchResult { broker: bo.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(bo.err)), "}")) }
+            }
+            return HttpDispatchResult { broker: bo.broker, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"replayed\":", i64_to_str(bo.replayed)), "}")) }
+        }
+
+        if str_eq(action, "ratelimit") && str_eq(method, "POST") {
+            let per_sec: i64 = parse_i64(extract_query_param(raw_path, "per_sec", "0"))
+            let rr: res[ConduitBroker, str] = conduit_set_rate_limit(b_in, tenant, queue, per_sec)
+            match rr {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"queue\":", json_quote(queue)), str_concat(",\"per_sec\":", str_concat(i64_to_str(per_sec), "}")))) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
+        if str_starts_with(action, "extend/") && str_eq(method, "POST") {
+            let jid: str = str_slice(action, 7, str_len(action))
+            let worker: str = extract_query_param(raw_path, "worker", "http_worker")
+            let ttl_ms: i64 = parse_i64(extract_query_param(raw_path, "ttl_ms", "30000"))
+            let er: res[ConduitBroker, str] = conduit_extend_lease(b_in, tenant, queue, jid, worker, ttl_ms)
+            match er {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"extended\":", json_quote(jid)), "}")) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
         }
 
         if str_starts_with(action, "ack/") && str_eq(method, "POST") {

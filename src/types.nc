@@ -1,5 +1,7 @@
 mod types
 
+import cluster
+
 // Core data types and compile-time linear delivery lease for Conduit.
 //
 // `DeliveryLease` is a compile-time `linear struct`: every leased job MUST
@@ -63,6 +65,8 @@ pub struct LeaseInfo {
     queue: str,
     worker_id: str,
     attempt: i64,
+    priority: i64,
+    throttled: bool,
     payload: str,
 }
 
@@ -78,6 +82,12 @@ pub struct LeaseOutcome {
     info: LeaseInfo,
 }
 
+pub struct DlqReplayBatchOutcome {
+    broker: ConduitBroker,
+    replayed: i64,
+    err: str,
+}
+
 pub struct ConduitBroker {
     dir: str,
     wal_path: str,
@@ -91,6 +101,13 @@ pub struct ConduitBroker {
     // Work queues: scoped_job_id -> serialized job record
     jobs: map[str, str],
     job_ids_nl: str,
+    job_priorities: map[str, i64],
+
+    // Per-queue token-bucket rate limiting (max leases/sec, 0 = unlimited)
+    queue_rate_limits: map[str, i64],
+    queue_rate_keys_nl: str,
+    queue_window_sec: map[str, i64],
+    queue_window_count: map[str, i64],
 
     // Idempotency keys: tenant::queue::idem_key -> job_id
     idem_index: map[str, str],
@@ -107,6 +124,9 @@ pub struct ConduitBroker {
     cron_jobs: map[str, str],
     cron_names_nl: str,
 
+    // Multi-node Raft-lite consensus & fencing state
+    cluster: ClusterNode,
+
     // Counters for Prometheus /metrics
     enqueued_total: i64,
     acked_total: i64,
@@ -114,6 +134,9 @@ pub struct ConduitBroker {
     dlq_total: i64,
     published_total: i64,
     cron_fired_total: i64,
+    throttled_total: i64,
+    extended_total: i64,
+    replayed_total: i64,
 
     // Crash recovery state
     torn_tail: bool,
