@@ -360,3 +360,18 @@ pub fn client_set_tenant_quota(c: ConduitClient, max_ready: i64) -> res[ConduitC
 pub fn client_get_tenant_quota(c: ConduitClient) -> str {
     return conduit_tenant_quota_json(c.broker, c.tenant)
 }
+
+pub fn client_set_dlq_alert(c: ConduitClient, queue: str, alert_stream: str) -> res[ConduitClient, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let ar: res[ConduitBroker, str] = conduit_set_dlq_alert(c.broker, c.tenant, queue, alert_stream)
+    match ar {
+        Ok(nb) => return Ok(ConduitClient { tenant: c.tenant, broker: nb }),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
+}
+
+pub fn client_stream_lag(c: ConduitClient, stream: str, group: str) -> str {
+    return conduit_stream_lag_json(c.broker, c.tenant, stream, group)
+}

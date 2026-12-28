@@ -73,6 +73,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
     let empty_ws: map[str, i64] = map[str, i64]()
     let empty_wc: map[str, i64] = map[str, i64]()
     let empty_tq: map[str, i64] = map[str, i64]()
+    let empty_da: map[str, str] = map[str, str]()
     let empty_idem: map[str, str] = map[str, str]()
     let empty_so: map[str, i64] = map[str, i64]()
     let empty_se: map[str, str] = map[str, str]()
@@ -104,7 +105,9 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         queue_window_sec: empty_ws,
         queue_window_count: empty_wc,
         tenant_quotas: empty_tq,
-        tenant_quota_keys_nl: "", 
+        tenant_quota_keys_nl: "",
+        dlq_alert_streams: empty_da,
+        dlq_alert_keys_nl: "", 
         idem_index: empty_idem,
         idem_keys_nl: "",
         stream_offsets: empty_so,
@@ -127,6 +130,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         expired_total: 0,
         cancelled_total: 0,
         quota_rejected_total: 0,
+        dlq_alerts_total: 0,
         torn_tail: false,
         wal_valid_len: 0,
         next_job_num: 1,
@@ -785,6 +789,14 @@ pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {
         b.tenant_quota_keys_nl = nl_add_unique(b.tenant_quota_keys_nl, t)
     }
 
+    if str_eq(f.op, "ALRT") {
+        let qkey: str = scoped_stream_key(f.tenant, f.queue)
+        let mut dam: map[str, str] = b.dlq_alert_streams
+        dam.set(qkey, f.meta)
+        b.dlq_alert_streams = dam
+        b.dlq_alert_keys_nl = nl_add_unique(b.dlq_alert_keys_nl, qkey)
+    }
+
     b.seq = f.seq
     b.last_leaf = f.leaf_hex
     b.leaves_nl = nl_append(b.leaves_nl, f.leaf_hex)
@@ -925,6 +937,12 @@ pub fn load_snapshot_buf(b_in: ConduitBroker, buf: str) -> res[ConduitBroker, st
             tqm.set(key, parse_i64(val))
             b.tenant_quotas = tqm
             b.tenant_quota_keys_nl = nl_add_unique(b.tenant_quota_keys_nl, key)
+        }
+        if str_eq(kind, "ALRT") {
+            let mut dam: map[str, str] = b.dlq_alert_streams
+            dam.set(key, val)
+            b.dlq_alert_streams = dam
+            b.dlq_alert_keys_nl = nl_add_unique(b.dlq_alert_keys_nl, key)
         }
         pos = p_nl + 1
     }
@@ -1587,6 +1605,102 @@ pub fn conduit_tenant_quota_json(b: ConduitBroker, tenant: str) -> str {
     return j
 }
 
+pub fn conduit_set_dlq_alert(b_in: ConduitBroker, tenant: str, queue: str, alert_stream: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) {
+        return Err("invalid queue name")
+    }
+    if str_len(alert_stream) > 0 && !is_safe_ident(alert_stream) {
+        return Err("invalid alert stream name")
+    }
+    return append_op(b_in, "ALRT", norm_tenant(tenant), queue, "", "", alert_stream)
+}
+
+pub fn conduit_emit_dlq_alert(b_in: ConduitBroker, tenant: str, queue: str, job_id: str, reason: str) -> ConduitBroker
+    uses [FS.Read, FS.Write, Clock]
+{
+    let t: str = norm_tenant(tenant)
+    let qkey: str = scoped_stream_key(t, queue)
+    let target: str = b_in.dlq_alert_streams.get(qkey).unwrap_or("")
+    if str_len(target) == 0 {
+        return b_in
+    }
+    let mut ev: str = "{\"event\":\"dlq_alert\",\"queue\":"
+    ev = str_concat(ev, json_quote(queue))
+    ev = str_concat(ev, ",\"job_id\":")
+    ev = str_concat(ev, json_quote(job_id))
+    ev = str_concat(ev, ",\"reason\":")
+    ev = str_concat(ev, json_quote(reason))
+    ev = str_concat(ev, "}")
+    let pr: res[ConduitBroker, str] = conduit_publish(b_in, t, target, ev)
+    match pr {
+        Ok(nb) => {
+            let mut b2: ConduitBroker = nb
+            b2.dlq_alerts_total = b2.dlq_alerts_total + 1
+            return b2
+        }
+        Err(_) => return b_in,
+    }
+    return b_in
+}
+
+pub fn conduit_dlq_alerts_json(b: ConduitBroker, tenant: str) -> str {
+    let t: str = norm_tenant(tenant)
+    let prefix: str = str_concat(t, "::")
+    let plen: i64 = str_len(prefix)
+    let n: i64 = nl_count(b.dlq_alert_keys_nl)
+    let mut arr: str = "["
+    let mut first: bool = true
+    let mut i: i64 = 0
+    while i < n {
+        let qkey: str = nl_at(b.dlq_alert_keys_nl, i)
+        if str_starts_with(qkey, prefix) {
+            let target: str = b.dlq_alert_streams.get(qkey).unwrap_or("")
+            if str_len(target) > 0 {
+                let qname: str = str_slice(qkey, plen, str_len(qkey))
+                if !first { arr = str_concat(arr, ",") }
+                first = false
+                arr = str_concat(arr, "{\"queue\":")
+                arr = str_concat(arr, json_quote(qname))
+                arr = str_concat(arr, ",\"alert_stream\":")
+                arr = str_concat(arr, json_quote(target))
+                arr = str_concat(arr, "}")
+            }
+        }
+        i = i + 1
+    }
+    arr = str_concat(arr, "]")
+    let mut j: str = "{\"ok\":true,\"alerts_total\":"
+    j = str_concat(j, i64_to_str(b.dlq_alerts_total))
+    j = str_concat(j, ",\"rules\":")
+    j = str_concat(j, arr)
+    j = str_concat(j, "}")
+    return j
+}
+
+pub fn conduit_stream_lag_json(b: ConduitBroker, tenant: str, stream: str, group: str) -> str {
+    let t: str = norm_tenant(tenant)
+    let skey: str = scoped_stream_key(t, stream)
+    let latest: i64 = b.stream_offsets.get(skey).unwrap_or(0)
+    let gkey: str = scoped_group_key(t, stream, group)
+    let committed: i64 = b.group_offsets.get(gkey).unwrap_or(0)
+    let mut lag: i64 = latest - committed
+    if lag < 0 { lag = 0 }
+    let mut j: str = "{\"ok\":true,\"stream\":"
+    j = str_concat(j, json_quote(stream))
+    j = str_concat(j, ",\"group\":")
+    j = str_concat(j, json_quote(group))
+    j = str_concat(j, ",\"latest_offset\":")
+    j = str_concat(j, i64_to_str(latest))
+    j = str_concat(j, ",\"committed_offset\":")
+    j = str_concat(j, i64_to_str(committed))
+    j = str_concat(j, ",\"lag\":")
+    j = str_concat(j, i64_to_str(lag))
+    j = str_concat(j, "}")
+    return j
+}
+
 pub fn conduit_cancel_job(
     b_in: ConduitBroker,
     tenant: str,
@@ -1802,7 +1916,16 @@ pub fn conduit_nack(
             meta = str_concat(meta, i64_to_str(next_avail))
             meta = str_concat(meta, "|")
             meta = str_concat(meta, clean_reason)
-            return append_op(b_in, "NACK", t, q, jid, "", meta)
+            let nr: res[ConduitBroker, str] = append_op(b_in, "NACK", t, q, jid, "", meta)
+            match nr {
+                Ok(nb) => {
+                    if str_eq(next_state, "dlq") {
+                        return Ok(conduit_emit_dlq_alert(nb, t, q, jid, clean_reason))
+                    }
+                    return Ok(nb)
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
     return Err("unreachable")
@@ -1820,7 +1943,12 @@ pub fn conduit_dead_letter(b_in: ConduitBroker, lease: DeliveryLease, reason: st
         return Err("job not found")
     }
     let clean_reason: str = str_replace(reason, "|", "/")
-    return append_op(b_in, "DLQ", t, q, jid, "", clean_reason)
+    let dr: res[ConduitBroker, str] = append_op(b_in, "DLQ", t, q, jid, "", clean_reason)
+    match dr {
+        Ok(nb) => return Ok(conduit_emit_dlq_alert(nb, t, q, jid, clean_reason)),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
 }
 
 pub fn find_job_queue(b: ConduitBroker, tenant: str, job_id: str) -> str {
@@ -2357,6 +2485,17 @@ pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
         tqi = tqi + 1
     }
 
+    let dan: i64 = nl_count(b.dlq_alert_keys_nl)
+    let mut dai: i64 = 0
+    while dai < dan {
+        let qkey: str = nl_at(b.dlq_alert_keys_nl, dai)
+        let target: str = b.dlq_alert_streams.get(qkey).unwrap_or("")
+        if str_len(target) > 0 {
+            snap = str_concat(snap, snap_encode_entry("ALRT", qkey, target))
+        }
+        dai = dai + 1
+    }
+
     let ws: res[i64, str] = fs_write_atomic(b.snap_path, snap)
     match ws {
         Err(e) => return Err(str_concat("snapshot write failed: ", e)),
@@ -2418,6 +2557,8 @@ pub fn conduit_prometheus_metrics(b: ConduitBroker) -> str {
     m = str_concat(m, i64_to_str(b.cancelled_total))
     m = str_concat(m, "\n# HELP conduit_quota_rejected_total Total enqueues rejected by tenant quota backpressure\n# TYPE conduit_quota_rejected_total counter\nconduit_quota_rejected_total ")
     m = str_concat(m, i64_to_str(b.quota_rejected_total))
+    m = str_concat(m, "\n# HELP conduit_dlq_alerts_total Total DLQ alert events emitted to alert streams\n# TYPE conduit_dlq_alerts_total counter\nconduit_dlq_alerts_total ")
+    m = str_concat(m, i64_to_str(b.dlq_alerts_total))
     m = str_concat(m, "\n")
     return m
 }

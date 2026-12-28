@@ -123,6 +123,10 @@ pub struct ConduitBroker {
     tenant_quotas: map[str, i64],
     tenant_quota_keys_nl: str,
 
+    // Per-queue durable dead-letter alert routing (tenant::queue -> alert_stream)
+    dlq_alert_streams: map[str, str],
+    dlq_alert_keys_nl: str,
+
     // Idempotency keys: tenant::queue::idem_key -> job_id
     idem_index: map[str, str],
     idem_keys_nl: str,
@@ -154,6 +158,7 @@ pub struct ConduitBroker {
     expired_total: i64,
     cancelled_total: i64,
     quota_rejected_total: i64,
+    dlq_alerts_total: i64,
 
     // Crash recovery state
     torn_tail: bool,
