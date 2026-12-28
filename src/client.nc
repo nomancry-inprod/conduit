@@ -217,3 +217,51 @@ pub fn client_outbox_relay(
     }
     return OutboxRelayResult { client: c, job_id: "", stream_offset: 0, deduplicated: false, err: "unreachable" }
 }
+
+pub fn client_enqueue_priority(
+    c: ConduitClient,
+    queue: str,
+    payload: str,
+    priority: i64,
+    delay_ms: i64,
+    max_retries: i64,
+    idem_key: str
+) -> ClientEnqueueResult
+    uses [FS.Read, FS.Write, Clock]
+{
+    let out: EnqueueOutcome = conduit_enqueue_priority(c.broker, c.tenant, queue, payload, priority, delay_ms, max_retries, idem_key)
+    return ClientEnqueueResult {
+        client: ConduitClient { tenant: c.tenant, broker: out.broker },
+        job_id: out.job_id,
+        deduplicated: out.deduplicated,
+        err: out.err,
+    }
+}
+
+pub fn client_extend_lease(
+    c: ConduitClient,
+    queue: str,
+    job_id: str,
+    worker_id: str,
+    extra_ttl_ms: i64
+) -> res[ConduitClient, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let er: res[ConduitBroker, str] = conduit_extend_lease(c.broker, c.tenant, queue, job_id, worker_id, extra_ttl_ms)
+    match er {
+        Ok(nb) => return Ok(ConduitClient { tenant: c.tenant, broker: nb }),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
+}
+
+pub fn client_set_rate_limit(c: ConduitClient, queue: str, per_sec: i64) -> res[ConduitClient, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let rr: res[ConduitBroker, str] = conduit_set_rate_limit(c.broker, c.tenant, queue, per_sec)
+    match rr {
+        Ok(nb) => return Ok(ConduitClient { tenant: c.tenant, broker: nb }),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
+}

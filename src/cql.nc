@@ -3,6 +3,7 @@ mod cql
 import types
 import merkle
 import engine
+import cluster
 
 // ConduitQL Command Parser & Dispatcher.
 // Scoped to [FS.Read, FS.Write, Clock] — zero network capabilities.
@@ -175,6 +176,7 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         }
         let mut delay_ms: i64 = 0
         let mut max_retries: i64 = 3
+        let mut priority: i64 = 5
         let mut idem_key: str = ""
         let mut payload: str = rest_after_keyword(cmd, "PAYLOAD")
         let mut ti: i64 = 2
@@ -192,20 +194,25 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
                         max_retries = parse_i64(tok_at(cmd, ti + 1))
                         ti = ti + 2
                     } else {
-                        if str_eq(t, "IDEM") {
-                            idem_key = tok_at(cmd, ti + 1)
+                        if str_eq(t, "PRIORITY") {
+                            priority = clamp_priority(parse_i64(tok_at(cmd, ti + 1)))
                             ti = ti + 2
                         } else {
-                            if str_len(payload) == 0 {
-                                payload = rest_after_tok(cmd, ti - 1)
+                            if str_eq(t, "IDEM") {
+                                idem_key = tok_at(cmd, ti + 1)
+                                ti = ti + 2
+                            } else {
+                                if str_len(payload) == 0 {
+                                    payload = rest_after_tok(cmd, ti - 1)
+                                }
+                                stop_opts = true
                             }
-                            stop_opts = true
                         }
                     }
                 }
             }
         }
-        let enq: EnqueueOutcome = conduit_enqueue(b_in, tenant, queue, payload, delay_ms, max_retries, idem_key)
+        let enq: EnqueueOutcome = conduit_enqueue_priority(b_in, tenant, queue, payload, priority, delay_ms, max_retries, idem_key)
         if str_len(enq.err) > 0 {
             return CqlExecResult { broker: enq.broker, res: cql_err(400, enq.err) }
         }
@@ -239,6 +246,9 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
             }
         }
         let out: LeaseOutcome = conduit_lease_open(b_in, tenant, queue, worker, ttl_ms)
+        if out.info.throttled {
+            return CqlExecResult { broker: out.broker, res: cql_err(429, "rate limit exceeded") }
+        }
         if !out.info.found {
             return CqlExecResult { broker: out.broker, res: cql_ok(200, "{\"ok\":true,\"found\":false}") }
         }
@@ -250,6 +260,8 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         j = str_concat(j, json_quote(out.info.worker_id))
         j = str_concat(j, ",\"attempt\":")
         j = str_concat(j, i64_to_str(out.info.attempt))
+        j = str_concat(j, ",\"priority\":")
+        j = str_concat(j, i64_to_str(out.info.priority))
         j = str_concat(j, ",\"payload\":")
         j = str_concat(j, json_quote(out.info.payload))
         j = str_concat(j, "}")
@@ -305,6 +317,18 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         }
         if str_eq(sub, "REPLAY") {
             let jid: str = tok_at(cmd, 3)
+            if str_len(jid) == 0 || str_eq(jid, "ALL") {
+                let mut lim: i64 = 0
+                if str_eq(tok_at(cmd, 4), "LIMIT") {
+                    lim = parse_i64(tok_at(cmd, 5))
+                }
+                let bo: DlqReplayBatchOutcome = conduit_dlq_replay_all(b_in, tenant, queue, lim)
+                if str_len(bo.err) > 0 {
+                    return CqlExecResult { broker: bo.broker, res: cql_err(400, bo.err) }
+                }
+                let j: str = str_concat(str_concat("{\"ok\":true,\"replayed\":", i64_to_str(bo.replayed)), "}")
+                return CqlExecResult { broker: bo.broker, res: cql_ok(200, j) }
+            }
             let rr: res[ConduitBroker, str] = conduit_dlq_replay(b_in, tenant, queue, jid)
             match rr {
                 Ok(nb) => {
@@ -471,6 +495,61 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
             }
             Err(e) => return CqlExecResult { broker: b_in, res: cql_err(500, e) },
         }
+    }
+
+    if str_eq(op, "EXTEND") {
+        let queue: str = tok_at(cmd, 1)
+        let jid: str = tok_at(cmd, 2)
+        let mut worker: str = "worker_default"
+        let mut ttl_ms: i64 = 30000
+        let mut ti: i64 = 3
+        while str_len(tok_at(cmd, ti)) > 0 {
+            let t: str = tok_at(cmd, ti)
+            if str_eq(t, "WORKER") {
+                worker = tok_at(cmd, ti + 1)
+                ti = ti + 2
+            } else {
+                if str_eq(t, "TTL") {
+                    ttl_ms = parse_i64(tok_at(cmd, ti + 1))
+                    ti = ti + 2
+                } else {
+                    ti = ti + 1
+                }
+            }
+        }
+        let er: res[ConduitBroker, str] = conduit_extend_lease(b_in, tenant, queue, jid, worker, ttl_ms)
+        match er {
+            Ok(nb) => {
+                let j: str = str_concat(str_concat("{\"ok\":true,\"extended\":", json_quote(jid)), str_concat(",\"ttl_ms\":", str_concat(i64_to_str(ttl_ms), "}")))
+                return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+            }
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+        }
+    }
+
+    if str_eq(op, "RATE") {
+        let sub: str = tok_at(cmd, 1)
+        if !str_eq(sub, "LIMIT") {
+            return CqlExecResult { broker: b_in, res: cql_err(400, "expected RATE LIMIT <queue> <per_sec>") }
+        }
+        let queue: str = tok_at(cmd, 2)
+        let per_sec: i64 = parse_i64(tok_at(cmd, 3))
+        let rr: res[ConduitBroker, str] = conduit_set_rate_limit(b_in, tenant, queue, per_sec)
+        match rr {
+            Ok(nb) => {
+                let j: str = str_concat(str_concat("{\"ok\":true,\"queue\":", json_quote(queue)), str_concat(",\"per_sec\":", str_concat(i64_to_str(per_sec), "}")))
+                return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+            }
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+        }
+    }
+
+    if str_eq(op, "CLUSTER") {
+        let sub: str = tok_at(cmd, 1)
+        if str_eq(sub, "STATUS") {
+            return CqlExecResult { broker: b_in, res: cql_ok(200, cluster_status_json(b_in.cluster)) }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected CLUSTER STATUS") }
     }
 
     return CqlExecResult { broker: b_in, res: cql_err(400, str_concat("unknown command: ", op)) }

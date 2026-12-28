@@ -10,22 +10,23 @@ Conduit completes the core Nomancry production infrastructure triad alongside **
 
 - **Compile-Time Delivery Guarantees (`linear struct DeliveryLease`)**: Leasing a job returns a linear token that NC's move-checker statically forces every worker path to consume via `conduit_ack`, `conduit_nack`, or `conduit_dead_letter`. Forgetting to acknowledge a job or double-acking a moved lease is rejected at compile time (`E219_USE_AFTER_MOVE`).
 - **All-in-One Async Primitives**:
-  - **Work Queues**: Delayed jobs, idempotency deduplication (`IDEM`), visibility lease expiration & automatic reclaim, exponential backoff retries, Dead-Letter Queue (`DLQ`), and one-command replay.
+  - **Work Queues**: Priority scheduling (`PRIORITY 0–9`), lease heartbeat extension (`EXTEND`), per-queue token-bucket rate limiting (`RATE LIMIT` / HTTP `429`), delayed jobs, idempotency deduplication (`IDEM`), visibility lease reclaim, exponential backoff retries, and single/batch Dead-Letter Queue (`DLQ REPLAY ALL`) recovery.
   - **Pub/Sub Streams**: Append-only event streams with independent multi-consumer-group fan-out and durable offset commits.
   - **Persistent Cron Scheduler**: Register recurring schedules (`CRON ADD`) and dispatch due jobs atomically (`CRON TICK`).
 - **AEAD Encryption-at-Rest (`src/crypto_at_rest.nc`, `uses []`)**: `crypto_kdf` key derivation, Monocypher **XChaCha20-Poly1305 AEAD**, and **Keyed BLAKE2b-256 Encrypt-then-MAC** (`CENC1|<nonce>|<ct>|<mac>`) bound to `(tenant, queue, item_id)` context and verified in constant time (`ct_eq`) before decryption.
 - **Incremental WAL Replication & Cryptographic Integrity**: Every WAL frame chains `prev_hex -> leaf_hex = BLAKE2b-256(...)`, supporting `REPLICATE FROM <seq>`, `GET/POST /replicate` (`409 Conflict` on tamper or sequence gap), Merkle inclusion proofs (`PROOF <seq>`), torn-tail auto-repair, and atomic snapshot compaction (`fs_write_atomic`).
 - **Typed `.nc` Client SDK & Strata Outbox Relay (`src/client.nc`)**: Ergonomic `ConduitClient` wrapper plus `client_outbox_relay` for idempotent `outbox::<entity_id>::<strata_seq>` fan-out from `strata` transactions.
-- **814 KB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server with constant-time Bearer Auth (`--auth-token`), and Prometheus `/metrics`.
+- **Multi-Node Raft-Lite Consensus & Fencing (`src/cluster.nc`, `uses []`)**: Deterministic leader election with log up-to-date checks, majority quorum commit advancement (`(N/2)+1`), stale-leader split-brain step-down, and monotonically increasing fencing tokens (`--node-id`, `--peers`).
+- **884 KB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server with constant-time Bearer Auth (`--auth-token`), and Prometheus `/metrics`.
 
 ## Quick Start
 
 ```bash
-# Type-check, verify capability policy, and run the 12-suite test harness
+# Type-check, verify capability policy, and run the 16-suite test harness
 nc check --manifest nc.toml
 nc test src/main.nc
 
-# Build native release binary (814 KB)
+# Build native release binary (884 KB)
 nc build --release src/main.nc -o conduit
 
 # Work Queue + Idempotency + Lease + Ack
@@ -35,7 +36,7 @@ nc build --release src/main.nc -o conduit
 ./conduit exec --dir ./my_broker --q 'ACK job_1'
 
 # Pub/Sub Streams + Consumer Groups
-./conduit exec --dir ./my_broker --q 'PUBLISH events {"kind":"deploy","ver":"0.2.0"}'
+./conduit exec --dir ./my_broker --q 'PUBLISH events {"kind":"deploy","ver":"0.3.0"}'
 ./conduit exec --dir ./my_broker --q 'SUBSCRIBE events GROUP analytics LIMIT 10'
 ./conduit exec --dir ./my_broker --q 'COMMIT events GROUP analytics OFFSET 1'
 
@@ -79,17 +80,17 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 
 | Category | Command |
 | :--- | :--- |
-| **Work Queues** | `ENQUEUE <queue> [DELAY <ms>] [RETRIES <n>] [IDEM <key>] PAYLOAD <data>`, `LEASE <queue> WORKER <id> [TTL <ms>]`, `ACK <job_id>`, `NACK <job_id> [BACKOFF <ms>] [REASON <text>]` |
-| **Dead-Letter Queue** | `DLQ LIST <queue>`, `DLQ REPLAY <queue> <job_id>` |
+| **Work Queues** | `ENQUEUE <queue> [PRIORITY <0-9>] [DELAY <ms>] [RETRIES <n>] [IDEM <key>] PAYLOAD <data>`, `LEASE <queue> WORKER <id> [TTL <ms>]`, `EXTEND <queue> <job_id> WORKER <id> TTL <ms>`, `RATE LIMIT <queue> <per_sec>`, `ACK <job_id>`, `NACK <job_id> [BACKOFF <ms>] [REASON <text>]` |
+| **Dead-Letter Queue** | `DLQ LIST <queue>`, `DLQ REPLAY <queue> <job_id>`, `DLQ REPLAY <queue> ALL [LIMIT <n>]` |
 | **Pub/Sub Streams** | `PUBLISH <stream> <payload>`, `SUBSCRIBE <stream> GROUP <group> [LIMIT <n>]`, `COMMIT <stream> GROUP <group> OFFSET <n>` |
 | **Cron Scheduler** | `CRON ADD <name> EVERY <ms> QUEUE <queue> PAYLOAD <data>`, `CRON TICK` |
-| **Replication & Ops** | `REPLICATE FROM <seq>`, `VERIFY`, `PROOF <seq>`, `COMPACT`, `STATS` |
+| **Cluster, Replication & Ops** | `CLUSTER STATUS`, `REPLICATE FROM <seq>`, `VERIFY`, `PROOF <seq>`, `COMPACT`, `STATS` |
 
 ## HTTP/1.1 API (`conduit serve`)
 
 | Method & Route | Description |
 | :--- | :--- |
-| `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.2.0"}`, always open) |
+| `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.3.0"}`, always open) |
 | `GET /metrics` | Prometheus text exposition metrics (`conduit_jobs_ready`, `conduit_wal_seq`, etc.) |
 | `GET /stats` | Live queue, stream, cron & Merkle root statistics |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
@@ -97,11 +98,18 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `GET /replicate?since=<seq>` | Stream verified WAL frames after `<seq>` |
 | `POST /replicate` | Cryptographically verify and apply replicated WAL chunk (`409 Conflict` on tamper/gap) |
 | `POST /cmd` | Execute any ConduitQL statement in request body (supports `?tenant=<id>`) |
-| `POST /queues/<q>/enqueue` | Enqueue job (`?delay_ms=0&retries=3&idem=<key>&tenant=<id>`) |
-| `POST /queues/<q>/lease` | Lease next ready job (`?worker=<id>&ttl_ms=30000`) |
+| `GET /cluster/status` | Live Raft-lite node role, term, leader, quorum, commit_seq & fencing token |
+| `POST /cluster/election` | Start election or process vote request (`?candidate=<id>&term=<n>&last_seq=<n>`) |
+| `POST /cluster/stepdown` | Step down leader gracefully (`?term=<n>&leader=<id>`) |
+| `POST /cluster/ack` | Record follower WAL ack and advance quorum commit (`?peer=<id>&seq=<n>`) |
+| `POST /queues/<q>/enqueue` | Enqueue job (`?priority=5&delay_ms=0&retries=3&idem=<key>&tenant=<id>`) |
+| `POST /queues/<q>/lease` | Lease highest-priority ready job (`?worker=<id>&ttl_ms=30000`, `429` if throttled) |
+| `POST /queues/<q>/extend/<id>` | Extend active lease TTL by owning worker (`?worker=<id>&ttl_ms=30000`) |
+| `POST /queues/<q>/ratelimit` | Set durable per-queue rate limit (`?per_sec=<n>`, `0` = unlimited) |
 | `POST /queues/<q>/ack/<id>` | Acknowledge leased job |
 | `POST /queues/<q>/nack/<id>` | Nack job with exponential backoff or DLQ transition (`?backoff_ms=100&reason=...`) |
 | `GET /queues/<q>/dlq` | List dead-lettered jobs for queue |
+| `POST /queues/<q>/dlq/replay` | Batch replay DLQ jobs back to ready (`?limit=<n>`) |
 | `POST /streams/<s>/publish` | Append event to stream |
 | `GET /streams/<s>/read` | Read stream events for consumer group (`?group=<name>&limit=50`) |
 | `POST /cron/tick` | Fire all due cron schedules |
@@ -114,11 +122,12 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `src/merkle.nc` | `[]` (Pure) | BLAKE2b-256 Merkle tree, inclusion proofs, constant-time `ct_eq` verification |
 | `src/log_codec.nc` | `[]` (Pure) | Length-prefixed binary-safe WAL & snapshot encoder/decoder |
 | `src/crypto_at_rest.nc` | `[]` (Pure) | `crypto_kdf`, Monocypher XChaCha20-Poly1305 AEAD, Keyed BLAKE2b-256 Encrypt-then-MAC |
+| `src/cluster.nc` | `[]` (Pure) | Raft-lite leader election, majority quorum commit, split-brain step-down & fencing tokens |
 | `src/engine.nc` | `[FS.Read, FS.Write, Clock]` | Crash-safe WAL, replication, work queues, DLQ, streams, cron, AEAD, compaction, metrics |
 | `src/client.nc` | `[FS.Read, FS.Write, Clock]` | Typed `ConduitClient` SDK and `client_outbox_relay` for Strata integration |
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server, constant-time Bearer Auth, `/replicate`, `/metrics` |
-| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 12-suite test harness |
+| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 16-suite test harness |
 
 ## License
 

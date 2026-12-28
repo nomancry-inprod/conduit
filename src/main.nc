@@ -8,12 +8,13 @@ import client
 import engine
 import cql
 import server
+import cluster
 
 // Conduit — Zero-Panic, Capability-Bounded, Linear-Lease Durable Message Broker,
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.2.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v0.3.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
@@ -178,9 +179,12 @@ pub fn main() -> i64
         let port: i64 = parse_i64(cli_flag("--port").unwrap_or("7433"))
         let max_reqs: i64 = parse_i64(cli_flag("--max-reqs").unwrap_or("0"))
         let auth_token: str = cli_flag("--auth-token").unwrap_or("")
+        let node_id: str = cli_flag("--node-id").unwrap_or("node-1")
+        let peers_csv: str = cli_flag("--peers").unwrap_or("")
         let opened: res[ConduitBroker, str] = conduit_open(dir)
         match opened {
-            Ok(b) => {
+            Ok(b0) => {
+                let b: ConduitBroker = conduit_with_cluster(b0, node_id, peers_csv)
                 let sr: res[i64, str] = conduit_serve(b, host, port, max_reqs, 5000, auth_token)
                 match sr {
                     Ok(_) => return 0,
@@ -530,4 +534,192 @@ pub fn test_typed_client_sdk_and_outbox()
 
     let evs: str = client_read_stream(c, "audit_stream", "compliance", 10)
     assert(str_contains(evs, "paracetamol"))
+}
+
+pub fn test_cluster_raft_election_quorum_and_fencing() {
+    let mut n1: ClusterNode = cluster_init("node-1", "node-2,node-3")
+    let mut n2: ClusterNode = cluster_init("node-2", "node-1,node-3")
+    let mut n3: ClusterNode = cluster_init("node-3", "node-1,node-2")
+
+    assert(cluster_size(n1) == 3)
+    assert(cluster_quorum_size(n1) == 2)
+    assert(!cluster_can_accept_write(n1))
+
+    // node-1 starts election in term 1
+    n1 = cluster_start_election(n1)
+    assert(str_eq(n1.role, "candidate"))
+    assert(n1.term == 1)
+
+    // node-2 rejects behind candidate (cand_last_seq 2 < local_seq 5)
+    let bad_vote: VoteReply = cluster_handle_vote_request(n2, "node-1", 1, 2, 5)
+    n2 = bad_vote.node
+    assert(!bad_vote.granted)
+
+    // node-2 grants vote when candidate log is up-to-date (5 >= 5)
+    let v2: VoteReply = cluster_handle_vote_request(n2, "node-1", 1, 5, 5)
+    n2 = v2.node
+    assert(v2.granted)
+    // node-2 cannot double-vote for node-3 in same term 1
+    let v2_dup: VoteReply = cluster_handle_vote_request(n2, "node-3", 1, 5, 5)
+    n2 = v2_dup.node
+    assert(!v2_dup.granted)
+
+    // node-1 receives quorum vote -> becomes leader with monotonic fencing token
+    n1 = cluster_receive_vote(n1, "node-2", v2.term, v2.granted, 5)
+    assert(str_eq(n1.role, "leader"))
+    assert(cluster_can_accept_write(n1))
+    let tok1: i64 = n1.fencing_token
+    assert(tok1 > 1000000)
+
+    // Quorum commit advances only once >= 2 nodes (self + node-2) confirm seq 5
+    n1 = cluster_ack_replica(n1, "node-2", 5, 5)
+    assert(n1.commit_seq == 5)
+
+    // Split-brain prevention: node-3 starts term 2 election and heartbeats node-1 -> node-1 steps down
+    n3 = cluster_start_election(n3)
+    n3 = cluster_start_election(n3)
+    let hb: HeartbeatReply = cluster_handle_heartbeat(n1, "node-3", n3.term, 5)
+    n1 = hb.node
+    assert(hb.accepted)
+    assert(hb.stepped_down)
+    assert(str_eq(n1.role, "follower"))
+    assert(str_eq(n1.leader_id, "node-3"))
+    assert(!cluster_can_accept_write(n1))
+}
+
+pub fn test_priority_queue_ordering_and_lease_heartbeat()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_pri_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let e_low: EnqueueOutcome = conduit_enqueue_priority(b, "ops", "alerts", "low_task", 1, 0, 3, "")
+    b = e_low.broker
+    let e_mid: EnqueueOutcome = conduit_enqueue_priority(b, "ops", "alerts", "mid_task", 5, 0, 3, "")
+    b = e_mid.broker
+    let e_crit: EnqueueOutcome = conduit_enqueue_priority(b, "ops", "alerts", "critical_task", 9, 0, 3, "")
+    b = e_crit.broker
+
+    // Reopen from disk to prove priority persists across WAL replay
+    b = conduit_open(dir).unwrap_or(b)
+
+    let l1: LeaseOutcome = conduit_lease_open(b, "ops", "alerts", "w_pri", 5000)
+    b = l1.broker
+    assert(l1.info.found)
+    assert(l1.info.priority == 9)
+    assert(str_eq(l1.info.payload, "critical_task"))
+
+    // Extend active lease by owner succeeds; wrong worker is rejected
+    let bad_ext: res[ConduitBroker, str] = conduit_extend_lease(b, "ops", "alerts", l1.info.job_id, "intruder", 60000)
+    assert(bad_ext.is_err())
+    let good_ext: res[ConduitBroker, str] = conduit_extend_lease(b, "ops", "alerts", l1.info.job_id, "w_pri", 60000)
+    assert(good_ext.is_ok())
+    b = good_ext.unwrap_or(b)
+    assert(b.extended_total == 1)
+
+    let lease1: DeliveryLease = conduit_lease_begin("ops", l1.info)
+    b = conduit_ack(b, lease1).unwrap_or(b)
+
+    // Next dispatch must be mid_task (5), then low_task (1)
+    let l2: LeaseOutcome = conduit_lease_open(b, "ops", "alerts", "w_pri", 5000)
+    b = l2.broker
+    assert(l2.info.priority == 5)
+    assert(str_eq(l2.info.payload, "mid_task"))
+    let lease2: DeliveryLease = conduit_lease_begin("ops", l2.info)
+    b = conduit_ack(b, lease2).unwrap_or(b)
+
+    let l3: LeaseOutcome = conduit_lease_open(b, "ops", "alerts", "w_pri", 5000)
+    b = l3.broker
+    assert(l3.info.priority == 1)
+    assert(str_eq(l3.info.payload, "low_task"))
+    let lease3: DeliveryLease = conduit_lease_begin("ops", l3.info)
+    b = conduit_ack(b, lease3).unwrap_or(b)
+}
+
+pub fn test_rate_limiting_and_dlq_replay()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_rl_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    // Set durable rate limit of 2 leases/sec on queue "emails"
+    b = conduit_set_rate_limit(b, "mkt", "emails", 2).unwrap_or(b)
+    let e1: EnqueueOutcome = conduit_enqueue(b, "mkt", "emails", "m1", 0, 1, "")
+    b = e1.broker
+    let e2: EnqueueOutcome = conduit_enqueue(b, "mkt", "emails", "m2", 0, 1, "")
+    b = e2.broker
+    let e3: EnqueueOutcome = conduit_enqueue(b, "mkt", "emails", "m3", 0, 1, "")
+    b = e3.broker
+
+    let l1: LeaseOutcome = conduit_lease_open(b, "mkt", "emails", "w1", 5000)
+    b = l1.broker
+    assert(l1.info.found && !l1.info.throttled)
+    let ls1: DeliveryLease = conduit_lease_begin("mkt", l1.info)
+    b = conduit_nack(b, ls1, "smtp_down", 0).unwrap_or(b)
+
+    let l2: LeaseOutcome = conduit_lease_open(b, "mkt", "emails", "w1", 5000)
+    b = l2.broker
+    assert(l2.info.found && !l2.info.throttled)
+    let ls2: DeliveryLease = conduit_lease_begin("mkt", l2.info)
+    b = conduit_nack(b, ls2, "smtp_down", 0).unwrap_or(b)
+
+    // 3rd lease in the same second must be throttled
+    let l3: LeaseOutcome = conduit_lease_open(b, "mkt", "emails", "w1", 5000)
+    b = l3.broker
+    assert(!l3.info.found && l3.info.throttled)
+    assert(b.throttled_total == 1)
+
+    // Lift rate limit, verify 2 jobs in DLQ, then batch replay all
+    b = conduit_set_rate_limit(b, "mkt", "emails", 0).unwrap_or(b)
+    let st_before: BrokerStats = conduit_stats(b)
+    assert(st_before.dlq_jobs == 2)
+
+    let bo: DlqReplayBatchOutcome = conduit_dlq_replay_all(b, "mkt", "emails", 0)
+    b = bo.broker
+    assert(str_len(bo.err) == 0)
+    assert(bo.replayed == 2)
+    assert(b.replayed_total == 2)
+
+    let st_after: BrokerStats = conduit_stats(b)
+    assert(st_after.dlq_jobs == 0)
+    assert(st_after.ready_jobs == 3)
+}
+
+pub fn test_v03_http_cluster_and_priority_routes()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_v03http_", i64_to_str(clock_now_ns()))
+    let b0: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    let mut b: ConduitBroker = conduit_with_cluster(b0, "node-a", "node-b,node-c")
+
+    let st_r: HttpDispatchResult = conduit_http_dispatch(b, "GET /cluster/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = st_r.broker
+    let el_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /cluster/election HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = el_r.broker
+    let enq_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/enqueue?priority=9 HTTP/1.1\r\nHost: localhost\r\n\r\nurgent_payload")
+    b = enq_r.broker
+    let rl_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/ratelimit?per_sec=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = rl_r.broker
+    let l1_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/lease?worker=w_http&ttl_ms=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = l1_r.broker
+    let ext_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/extend/job_1?worker=w_http&ttl_ms=60000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = ext_r.broker
+    let l2_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/lease?worker=w_http&ttl_ms=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = l2_r.broker
+    let met_r: HttpDispatchResult = conduit_http_dispatch(b, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = met_r.broker
+
+    assert(str_contains(st_r.response, "200 OK"))
+    assert(str_contains(st_r.response, "\"role\":\"follower\""))
+    assert(str_contains(st_r.response, "\"quorum\":2"))
+    assert(str_contains(el_r.response, "\"role\":\"candidate\""))
+    assert(str_contains(el_r.response, "\"term\":1"))
+    assert(str_contains(enq_r.response, "200 OK"))
+    assert(str_contains(rl_r.response, "200 OK"))
+    assert(str_contains(l1_r.response, "200 OK"))
+    assert(str_contains(l1_r.response, "\"priority\":9"))
+    assert(str_contains(ext_r.response, "200 OK"))
+    assert(str_contains(l2_r.response, "429 Too Many Requests"))
+    assert(str_contains(met_r.response, "conduit_jobs_throttled_total 1"))
+    assert(str_contains(met_r.response, "conduit_leases_extended_total 1"))
 }
