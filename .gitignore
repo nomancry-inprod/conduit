@@ -4,3 +4,4 @@ conduit_data/
 *.o
 *.c.tmp
 /tmp/
+.nc/

@@ -1,7 +1,0 @@
-module=client
-source_hash=c81f057839da1a7474df92e22ff868a017437ed867d9bfc015c2a30f77012675
-pub_fns=12
-pub_structs=4
-pub_enums=0
-capabilities=Clock,FS.Read,FS.Write
-timestamp=1798498382

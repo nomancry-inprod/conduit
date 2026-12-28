@@ -1,7 +1,0 @@
-module=cql
-source_hash=7dadb7f60de2b62ad8ff59079adcc28e3f2b39b013fb7dfd7fb23700bccb9416
-pub_fns=8
-pub_structs=1
-pub_enums=0
-capabilities=Clock,FS.Read,FS.Write
-timestamp=1798498406
