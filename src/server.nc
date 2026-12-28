@@ -5,6 +5,7 @@ import merkle
 import engine
 import cql
 import cluster
+import ui
 
 // Conduit Live HTTP/1.1 TCP Server.
 // Zero external dependencies; validates paths, exposes Prometheus /metrics,
@@ -142,13 +143,20 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
     let tenant: str = extract_query_param(raw_path, "tenant", "default")
     let body: str = http_extract_body(raw_req)
 
+    if (str_eq(path, "/") || str_eq(path, "/ui")) && str_eq(method, "GET") {
+        return HttpDispatchResult {
+            broker: b_in,
+            response: http_resp(200, "text/html; charset=utf-8", conduit_console_html()),
+        }
+    }
+
     if str_eq(path, "/health") {
         if !str_eq(method, "GET") {
             return HttpDispatchResult { broker: b_in, response: http_json_resp(405, "{\"ok\":false,\"error\":\"method not allowed\"}") }
         }
         return HttpDispatchResult {
             broker: b_in,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.3.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.4.0\"}"),
         }
     }
 
@@ -273,7 +281,8 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
             let delay_ms: i64 = parse_i64(extract_query_param(raw_path, "delay_ms", "0"))
             let retries: i64 = parse_i64(extract_query_param(raw_path, "retries", "3"))
             let idem: str = extract_query_param(raw_path, "idem", "")
-            let enq: EnqueueOutcome = conduit_enqueue_priority(b_in, tenant, queue, body, priority, delay_ms, retries, idem)
+            let deps_csv: str = extract_query_param(raw_path, "depends_on", "")
+            let enq: EnqueueOutcome = conduit_enqueue_dag(b_in, tenant, queue, body, priority, delay_ms, retries, idem, deps_csv)
             if str_len(enq.err) > 0 {
                 return HttpDispatchResult { broker: enq.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(enq.err)), "}")) }
             }
@@ -314,6 +323,15 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
                 Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"queue\":", json_quote(queue)), str_concat(",\"per_sec\":", str_concat(i64_to_str(per_sec), "}")))) },
                 Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
             }
+        }
+
+        if str_starts_with(action, "dag/") && str_eq(method, "GET") {
+            let jid: str = str_slice(action, 4, str_len(action))
+            let j: str = conduit_dag_status_json(b_in, tenant, queue, jid)
+            if str_contains(j, "\"ok\":false") {
+                return HttpDispatchResult { broker: b_in, response: http_json_resp(404, j) }
+            }
+            return HttpDispatchResult { broker: b_in, response: http_json_resp(200, j) }
         }
 
         if str_starts_with(action, "extend/") && str_eq(method, "POST") {

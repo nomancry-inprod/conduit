@@ -102,6 +102,7 @@ pub struct ConduitBroker {
     jobs: map[str, str],
     job_ids_nl: str,
     job_priorities: map[str, i64],
+    job_deps: map[str, str],
 
     // Per-queue token-bucket rate limiting (max leases/sec, 0 = unlimited)
     queue_rate_limits: map[str, i64],

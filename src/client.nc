@@ -265,3 +265,28 @@ pub fn client_set_rate_limit(c: ConduitClient, queue: str, per_sec: i64) -> res[
     }
     return Err("unreachable")
 }
+
+pub fn client_enqueue_dag(
+    c: ConduitClient,
+    queue: str,
+    payload: str,
+    priority: i64,
+    delay_ms: i64,
+    max_retries: i64,
+    idem_key: str,
+    deps_csv: str
+) -> ClientEnqueueResult
+    uses [FS.Read, FS.Write, Clock]
+{
+    let out: EnqueueOutcome = conduit_enqueue_dag(c.broker, c.tenant, queue, payload, priority, delay_ms, max_retries, idem_key, deps_csv)
+    return ClientEnqueueResult {
+        client: ConduitClient { tenant: c.tenant, broker: out.broker },
+        job_id: out.job_id,
+        deduplicated: out.deduplicated,
+        err: out.err,
+    }
+}
+
+pub fn client_dag_status(c: ConduitClient, queue: str, job_id: str) -> str {
+    return conduit_dag_status_json(c.broker, c.tenant, queue, job_id)
+}

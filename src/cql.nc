@@ -178,6 +178,7 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         let mut max_retries: i64 = 3
         let mut priority: i64 = 5
         let mut idem_key: str = ""
+        let mut deps_csv: str = ""
         let mut payload: str = rest_after_keyword(cmd, "PAYLOAD")
         let mut ti: i64 = 2
         let mut stop_opts: bool = false
@@ -202,17 +203,22 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
                                 idem_key = tok_at(cmd, ti + 1)
                                 ti = ti + 2
                             } else {
-                                if str_len(payload) == 0 {
-                                    payload = rest_after_tok(cmd, ti - 1)
+                                if str_eq(t, "DEPENDS_ON") {
+                                    deps_csv = tok_at(cmd, ti + 1)
+                                    ti = ti + 2
+                                } else {
+                                    if str_len(payload) == 0 {
+                                        payload = rest_after_tok(cmd, ti - 1)
+                                    }
+                                    stop_opts = true
                                 }
-                                stop_opts = true
                             }
                         }
                     }
                 }
             }
         }
-        let enq: EnqueueOutcome = conduit_enqueue_priority(b_in, tenant, queue, payload, priority, delay_ms, max_retries, idem_key)
+        let enq: EnqueueOutcome = conduit_enqueue_dag(b_in, tenant, queue, payload, priority, delay_ms, max_retries, idem_key, deps_csv)
         if str_len(enq.err) > 0 {
             return CqlExecResult { broker: enq.broker, res: cql_err(400, enq.err) }
         }
@@ -542,6 +548,20 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
             }
             Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
         }
+    }
+
+    if str_eq(op, "DAG") {
+        let sub: str = tok_at(cmd, 1)
+        if str_eq(sub, "STATUS") {
+            let queue: str = tok_at(cmd, 2)
+            let jid: str = tok_at(cmd, 3)
+            let j: str = conduit_dag_status_json(b_in, tenant, queue, jid)
+            if str_contains(j, "\"ok\":false") {
+                return CqlExecResult { broker: b_in, res: CmdResult { ok: false, status: 404, body_json: j, err: "job not found" } }
+            }
+            return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected DAG STATUS <queue> <job_id>") }
     }
 
     if str_eq(op, "CLUSTER") {
