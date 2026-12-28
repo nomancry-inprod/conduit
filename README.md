@@ -1,6 +1,6 @@
 # Conduit
 
-**Version `0.5.0`** · **Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
+**Version `0.6.0`** · **Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
 
 ![Conduit Architecture](assets/architecture.svg)
 
@@ -20,16 +20,17 @@ Conduit completes the core Nomancry production infrastructure triad alongside **
 - **Durable Workflow DAGs (`DEPENDS_ON`)**: Declare parent-child job dependencies (`DEPENDS_ON job_1,job_2`) persisted across WAL replay and snapshot compaction (`JDEP`); downstream tasks stay gated until every parent is `done` and expose live dependency/DLQ status (`DAG STATUS` / `GET /queues/<q>/dag/<id>`).
 - **Built-In Live Web Console (`GET /` & `GET /ui`)**: Zero-dependency dark-mode observability dashboard served directly from the native binary with auto-refreshing queue/cluster/Merkle telemetry, interactive ConduitQL runner, and Bearer token support.
 - **Job TTL Auto-Expiry, Queue Pause/Resume, Schema Contracts & Stream Retention**: Expire stale jobs (`EXPIRES_IN <ms>`, `SWEEP` / `POST /sweep`), durably pause/resume queues (`PAUSE`/`RESUME` returning HTTP `503`), enforce JSON payload contracts per queue (`SCHEMA SET <q> REQUIRED <f1,f2>`), and cap stream storage (`STREAM RETENTION <s> <max>`).
-- **1.07 MB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server + Web Console, constant-time Bearer Auth (`--auth-token`), and Prometheus `/metrics`.
+- **Atomic Batch Enqueue, Worker Progress Checkpoints & Cancel/Purge**: Pre-validated all-or-nothing batch enqueue (`POST /queues/<q>/enqueue_batch`), durable worker progress checkpoints (`PROGRESS` / `GET /queues/<q>/job/<id>`, `JPRO` snapshots), single-job cancellation (`CANCEL`), and queue purge (`PURGE`).
+- **1.15 MB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server + Web Console, constant-time Bearer Auth (`--auth-token`), and Prometheus `/metrics`.
 
 ## Quick Start
 
 ```bash
-# Type-check, verify capability policy, and run the 24-suite test harness
+# Type-check, verify capability policy, and run the 28-suite test harness
 nc check --manifest nc.toml
 nc test src/main.nc
 
-# Build native release binary (1.07 MB)
+# Build native release binary (1.15 MB)
 nc build --release src/main.nc -o conduit
 
 # Work Queue + Idempotency + Lease + Ack
@@ -39,7 +40,7 @@ nc build --release src/main.nc -o conduit
 ./conduit exec --dir ./my_broker --q 'ACK job_1'
 
 # Pub/Sub Streams + Consumer Groups
-./conduit exec --dir ./my_broker --q 'PUBLISH events {"kind":"deploy","ver":"0.5.0"}'
+./conduit exec --dir ./my_broker --q 'PUBLISH events {"kind":"deploy","ver":"0.6.0"}'
 ./conduit exec --dir ./my_broker --q 'SUBSCRIBE events GROUP analytics LIMIT 10'
 ./conduit exec --dir ./my_broker --q 'COMMIT events GROUP analytics OFFSET 1'
 
@@ -96,7 +97,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | Method & Route | Description |
 | :--- | :--- |
 | `GET /`, `GET /ui` | Built-in zero-dependency live Web Console (stats, cluster, Merkle, ConduitQL runner; always open) |
-| `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.5.0"}`, always open) |
+| `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.6.0"}`, always open) |
 | `GET /metrics` | Prometheus text exposition metrics (`conduit_jobs_ready`, `conduit_wal_seq`, etc.) |
 | `GET /stats` | Live queue, stream, cron & Merkle root statistics |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
@@ -135,7 +136,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `src/client.nc` | `[FS.Read, FS.Write, Clock]` | Typed `ConduitClient` SDK and `client_outbox_relay` for Strata integration |
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server, constant-time Bearer Auth, `/replicate`, `/metrics` |
-| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 24-suite test harness |
+| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 28-suite test harness |
 
 ## Contributors & AI Agents
 

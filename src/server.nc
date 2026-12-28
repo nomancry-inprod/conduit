@@ -156,7 +156,7 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         }
         return HttpDispatchResult {
             broker: b_in,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.5.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.6.0\"}"),
         }
     }
 
@@ -329,6 +329,61 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
                 Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"queue\":", json_quote(queue)), str_concat(",\"per_sec\":", str_concat(i64_to_str(per_sec), "}")))) },
                 Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
             }
+        }
+
+        if str_eq(action, "enqueue_batch") && str_eq(method, "POST") {
+            let priority: i64 = clamp_priority(parse_i64(extract_query_param(raw_path, "priority", "5")))
+            let delay_ms: i64 = parse_i64(extract_query_param(raw_path, "delay_ms", "0"))
+            let retries: i64 = parse_i64(extract_query_param(raw_path, "retries", "3"))
+            let expires_in_ms: i64 = parse_i64(extract_query_param(raw_path, "expires_in_ms", "0"))
+            let bo: BatchEnqueueOutcome = conduit_enqueue_batch(b_in, tenant, queue, body, priority, delay_ms, retries, expires_in_ms)
+            if str_len(bo.err) > 0 {
+                return HttpDispatchResult { broker: bo.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(bo.err)), "}")) }
+            }
+            let mut j: str = "{\"ok\":true,\"count\":"
+            j = str_concat(j, i64_to_str(bo.count))
+            j = str_concat(j, ",\"job_ids\":")
+            j = str_concat(j, bo.job_ids_json)
+            j = str_concat(j, "}")
+            return HttpDispatchResult { broker: bo.broker, response: http_json_resp(200, j) }
+        }
+
+        if str_eq(action, "purge") && str_eq(method, "POST") {
+            let po: PurgeOutcome = conduit_purge_queue(b_in, tenant, queue)
+            if str_len(po.err) > 0 {
+                return HttpDispatchResult { broker: po.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(po.err)), "}")) }
+            }
+            return HttpDispatchResult { broker: po.broker, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"purged\":", i64_to_str(po.purged)), "}")) }
+        }
+
+        if str_starts_with(action, "cancel/") && str_eq(method, "POST") {
+            let jid: str = str_slice(action, 7, str_len(action))
+            let reason: str = extract_query_param(raw_path, "reason", "http_cancel")
+            let cr: res[ConduitBroker, str] = conduit_cancel_job(b_in, tenant, queue, jid, reason)
+            match cr {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"cancelled\":", json_quote(jid)), "}")) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
+        if str_starts_with(action, "progress/") && str_eq(method, "POST") {
+            let jid: str = str_slice(action, 9, str_len(action))
+            let worker: str = extract_query_param(raw_path, "worker", "http_worker")
+            let pct: i64 = parse_i64(extract_query_param(raw_path, "pct", "0"))
+            let pr: res[ConduitBroker, str] = conduit_report_progress(b_in, tenant, queue, jid, worker, pct, body)
+            match pr {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"job_id\":", json_quote(jid)), str_concat(",\"pct\":", str_concat(i64_to_str(pct), "}")))) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
+        if str_starts_with(action, "job/") && str_eq(method, "GET") {
+            let jid: str = str_slice(action, 4, str_len(action))
+            let j: str = conduit_job_inspect_json(b_in, tenant, queue, jid)
+            if str_contains(j, "\"ok\":false") {
+                return HttpDispatchResult { broker: b_in, response: http_json_resp(404, j) }
+            }
+            return HttpDispatchResult { broker: b_in, response: http_json_resp(200, j) }
         }
 
         if str_eq(action, "pause") && str_eq(method, "POST") {
