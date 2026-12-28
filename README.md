@@ -13,18 +13,19 @@ Conduit completes the core Nomancry production infrastructure triad alongside **
   - **Work Queues**: Delayed jobs, idempotency deduplication (`IDEM`), visibility lease expiration & automatic reclaim, exponential backoff retries, Dead-Letter Queue (`DLQ`), and one-command replay.
   - **Pub/Sub Streams**: Append-only event streams with independent multi-consumer-group fan-out and durable offset commits.
   - **Persistent Cron Scheduler**: Register recurring schedules (`CRON ADD`) and dispatch due jobs atomically (`CRON TICK`).
-- **Cryptographic Hash-Chained WAL**: Every broker event chains `prev_hex -> leaf_hex = BLAKE2b-256(...)`, supporting on-disk integrity audits (`VERIFY`), Merkle inclusion proofs (`PROOF <seq>`), automatic torn-tail crash recovery, and atomic snapshot compaction (`fs_write_atomic`).
-- **Static Capability Isolation**: Pure WAL framing, Merkle proofs, and types declare `uses []`. The broker engine is strictly scoped to `[FS.Read, FS.Write, Clock]` with `Proc`, `FFI`, and outbound `Net.Http`/`Net.Https` denied in `nc.toml`.
-- **595 KB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server, and Prometheus `/metrics` endpoint.
+- **AEAD Encryption-at-Rest (`src/crypto_at_rest.nc`, `uses []`)**: `crypto_kdf` key derivation, Monocypher **XChaCha20-Poly1305 AEAD**, and **Keyed BLAKE2b-256 Encrypt-then-MAC** (`CENC1|<nonce>|<ct>|<mac>`) bound to `(tenant, queue, item_id)` context and verified in constant time (`ct_eq`) before decryption.
+- **Incremental WAL Replication & Cryptographic Integrity**: Every WAL frame chains `prev_hex -> leaf_hex = BLAKE2b-256(...)`, supporting `REPLICATE FROM <seq>`, `GET/POST /replicate` (`409 Conflict` on tamper or sequence gap), Merkle inclusion proofs (`PROOF <seq>`), torn-tail auto-repair, and atomic snapshot compaction (`fs_write_atomic`).
+- **Typed `.nc` Client SDK & Strata Outbox Relay (`src/client.nc`)**: Ergonomic `ConduitClient` wrapper plus `client_outbox_relay` for idempotent `outbox::<entity_id>::<strata_seq>` fan-out from `strata` transactions.
+- **814 KB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server with constant-time Bearer Auth (`--auth-token`), and Prometheus `/metrics`.
 
 ## Quick Start
 
 ```bash
-# Type-check, verify capability policy, and run the 8-suite test harness
+# Type-check, verify capability policy, and run the 12-suite test harness
 nc check --manifest nc.toml
 nc test src/main.nc
 
-# Build native release binary (595 KB)
+# Build native release binary (814 KB)
 nc build --release src/main.nc -o conduit
 
 # Work Queue + Idempotency + Lease + Ack
@@ -34,7 +35,7 @@ nc build --release src/main.nc -o conduit
 ./conduit exec --dir ./my_broker --q 'ACK job_1'
 
 # Pub/Sub Streams + Consumer Groups
-./conduit exec --dir ./my_broker --q 'PUBLISH events {"kind":"deploy","ver":"0.1.0"}'
+./conduit exec --dir ./my_broker --q 'PUBLISH events {"kind":"deploy","ver":"0.2.0"}'
 ./conduit exec --dir ./my_broker --q 'SUBSCRIBE events GROUP analytics LIMIT 10'
 ./conduit exec --dir ./my_broker --q 'COMMIT events GROUP analytics OFFSET 1'
 
@@ -47,21 +48,31 @@ nc build --release src/main.nc -o conduit
 ./conduit compact --dir ./my_broker
 ./conduit metrics --dir ./my_broker
 
-# Start live HTTP/1.1 REST + /metrics server
-./conduit serve --dir ./my_broker --port 7433
+# Start live HTTP/1.1 REST + /metrics server with constant-time Bearer Auth
+./conduit serve --dir ./my_broker --port 7433 --auth-token "your-secret-token"
 ```
 
-## Linear Delivery Lease API (Embedded `.nc`)
+## Typed Client SDK, AEAD & Linear Lease API (Embedded `.nc`)
 
 ```nc
-let lo: LeaseOutcome = conduit_lease_open(broker, "org1", "orders", "worker_1", 30000)
-broker = lo.broker
-if lo.info.found {
-    let lease: DeliveryLease = conduit_lease_begin("org1", lo.info)
-    // Compiler statically requires consuming `lease` exactly once:
-    // conduit_ack(broker, lease) | conduit_nack(broker, lease, reason, backoff_ms) | conduit_dead_letter(broker, lease, reason)
-    broker = conduit_ack(broker, lease).unwrap_or(broker)
+let mut c: ConduitClient = client_open("./broker_data", "org1").unwrap_or(...)
+let key: secret[bytes[32]] = conduit_derive_key(secret("master-passphrase"), "conduit-prod")
+
+// Encrypt payload at rest (XChaCha20-Poly1305 + Keyed BLAKE2b-256 context MAC)
+let enq: ClientEnqueueResult = client_enqueue_encrypted(c, "payments", "{\"amount\":100}", 0, 3, "pay-1", key, "conduit-prod")
+c = enq.client
+
+// Lease -> decrypt -> consume linear DeliveryLease (compile-time enforced)
+let lr: ClientLeaseResult = client_lease(c, "payments", "worker_1", 30000)
+c = lr.client
+if lr.info.found {
+    let plain: str = client_decrypt_job(c, lr.info, key).unwrap_or("")
+    let lease: DeliveryLease = client_begin_lease(c, lr.info)
+    c = client_ack(c, lease).unwrap_or(c)
 }
+
+// Transactional Outbox Relay (pairs with Strata MVCC seq)
+let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream", "order_42", 7, "{\"status\":\"paid\"}")
 ```
 
 ## ConduitQL Reference
@@ -72,17 +83,19 @@ if lo.info.found {
 | **Dead-Letter Queue** | `DLQ LIST <queue>`, `DLQ REPLAY <queue> <job_id>` |
 | **Pub/Sub Streams** | `PUBLISH <stream> <payload>`, `SUBSCRIBE <stream> GROUP <group> [LIMIT <n>]`, `COMMIT <stream> GROUP <group> OFFSET <n>` |
 | **Cron Scheduler** | `CRON ADD <name> EVERY <ms> QUEUE <queue> PAYLOAD <data>`, `CRON TICK` |
-| **Integrity & Ops** | `VERIFY`, `PROOF <seq>`, `COMPACT`, `STATS` |
+| **Replication & Ops** | `REPLICATE FROM <seq>`, `VERIFY`, `PROOF <seq>`, `COMPACT`, `STATS` |
 
 ## HTTP/1.1 API (`conduit serve`)
 
 | Method & Route | Description |
 | :--- | :--- |
-| `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.1.0"}`) |
+| `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.2.0"}`, always open) |
 | `GET /metrics` | Prometheus text exposition metrics (`conduit_jobs_ready`, `conduit_wal_seq`, etc.) |
 | `GET /stats` | Live queue, stream, cron & Merkle root statistics |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
 | `POST /compact` | Atomically write `snapshot.conduit` and reset `wal.conduit` |
+| `GET /replicate?since=<seq>` | Stream verified WAL frames after `<seq>` |
+| `POST /replicate` | Cryptographically verify and apply replicated WAL chunk (`409 Conflict` on tamper/gap) |
 | `POST /cmd` | Execute any ConduitQL statement in request body (supports `?tenant=<id>`) |
 | `POST /queues/<q>/enqueue` | Enqueue job (`?delay_ms=0&retries=3&idem=<key>&tenant=<id>`) |
 | `POST /queues/<q>/lease` | Lease next ready job (`?worker=<id>&ttl_ms=30000`) |
@@ -100,10 +113,12 @@ if lo.info.found {
 | `src/types.nc` | `[]` (Pure) | `linear struct DeliveryLease`, `ConduitBroker`, WAL/Stats/Lease structs |
 | `src/merkle.nc` | `[]` (Pure) | BLAKE2b-256 Merkle tree, inclusion proofs, constant-time `ct_eq` verification |
 | `src/log_codec.nc` | `[]` (Pure) | Length-prefixed binary-safe WAL & snapshot encoder/decoder |
-| `src/engine.nc` | `[FS.Read, FS.Write, Clock]` | Crash-safe WAL, torn-tail repair, work queues, DLQ, streams, cron, compaction, metrics |
+| `src/crypto_at_rest.nc` | `[]` (Pure) | `crypto_kdf`, Monocypher XChaCha20-Poly1305 AEAD, Keyed BLAKE2b-256 Encrypt-then-MAC |
+| `src/engine.nc` | `[FS.Read, FS.Write, Clock]` | Crash-safe WAL, replication, work queues, DLQ, streams, cron, AEAD, compaction, metrics |
+| `src/client.nc` | `[FS.Read, FS.Write, Clock]` | Typed `ConduitClient` SDK and `client_outbox_relay` for Strata integration |
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
-| `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server & Prometheus `/metrics` |
-| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 8-suite test harness |
+| `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server, constant-time Bearer Auth, `/replicate`, `/metrics` |
+| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 12-suite test harness |
 
 ## License
 

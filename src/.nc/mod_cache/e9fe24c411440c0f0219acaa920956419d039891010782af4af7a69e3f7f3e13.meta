@@ -1,0 +1,7 @@
+module=main
+source_hash=e9fe24c411440c0f0219acaa920956419d039891010782af4af7a69e3f7f3e13
+pub_fns=15
+pub_structs=0
+pub_enums=0
+capabilities=CLI,Clock,FS.Read,FS.Write,IO,Net.Listen
+timestamp=1798498406

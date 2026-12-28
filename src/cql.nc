@@ -449,5 +449,29 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         return CqlExecResult { broker: b_in, res: cql_err(400, "expected CRON ADD or CRON TICK") }
     }
 
+    if str_eq(op, "REPLICATE") {
+        let kw: str = tok_at(cmd, 1)
+        let mut since: i64 = 0
+        if str_eq(kw, "FROM") {
+            since = parse_i64(tok_at(cmd, 2))
+        } else {
+            since = parse_i64(kw)
+        }
+        let rr: res[str, str] = conduit_replicate_from(b_in, since)
+        match rr {
+            Ok(chunk) => {
+                let mut j: str = "{\"ok\":true,\"since\":"
+                j = str_concat(j, i64_to_str(since))
+                j = str_concat(j, ",\"bytes\":")
+                j = str_concat(j, i64_to_str(str_len(chunk)))
+                j = str_concat(j, ",\"wal_chunk\":")
+                j = str_concat(j, json_quote(chunk))
+                j = str_concat(j, "}")
+                return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
+            }
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(500, e) },
+        }
+    }
+
     return CqlExecResult { broker: b_in, res: cql_err(400, str_concat("unknown command: ", op)) }
 }

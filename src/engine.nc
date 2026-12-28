@@ -3,6 +3,7 @@ mod engine
 import types
 import merkle
 import log_codec
+import crypto_at_rest
 
 // Conduit Core Broker Engine:
 //   - Crash-safe append-only WAL (wal.conduit) + BLAKE2b-256 Merkle chain
@@ -1327,4 +1328,163 @@ pub fn conduit_prometheus_metrics(b: ConduitBroker) -> str {
     m = str_concat(m, i64_to_str(b.nacked_total))
     m = str_concat(m, "\n")
     return m
+}
+
+// --- Phase 2: AEAD Encryption-at-Rest (XChaCha20-Poly1305 + Keyed BLAKE2b) --
+
+pub fn conduit_enqueue_encrypted(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue: str,
+    plaintext: str,
+    delay_ms: i64,
+    max_retries: i64,
+    idem_key: str,
+    key: secret[bytes[32]],
+    salt_label: str
+) -> EnqueueOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) {
+        return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: "invalid queue name" }
+    }
+    let t: str = norm_tenant(tenant)
+    if str_len(idem_key) > 0 {
+        let ikey: str = scoped_idem_key(t, queue, idem_key)
+        let existing: opt[str] = b_in.idem_index.get(ikey)
+        match existing {
+            Some(eid) => {
+                return EnqueueOutcome { broker: b_in, job_id: eid, deduplicated: true, err: "" }
+            }
+            None => {}
+        }
+    }
+    let jid: str = str_concat("job_", i64_to_str(b_in.next_job_num))
+    let sealed: str = conduit_aead_seal(key, b_in.seq + 1, t, queue, jid, salt_label, plaintext)
+    return conduit_enqueue(b_in, t, queue, sealed, delay_ms, max_retries, idem_key)
+}
+
+pub fn conduit_decrypt_payload(
+    stored: str,
+    tenant: str,
+    queue: str,
+    item_id: str,
+    key: secret[bytes[32]]
+) -> res[str, str] {
+    return conduit_aead_open(key, norm_tenant(tenant), queue, item_id, stored)
+}
+
+pub fn conduit_publish_encrypted(
+    b_in: ConduitBroker,
+    tenant: str,
+    stream: str,
+    plaintext: str,
+    key: secret[bytes[32]],
+    salt_label: str
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(stream) {
+        return Err("invalid stream name")
+    }
+    let t: str = norm_tenant(tenant)
+    let skey: str = scoped_stream_key(t, stream)
+    let next_off: i64 = b_in.stream_offsets.get(skey).unwrap_or(0) + 1
+    let item_id: str = i64_to_str(next_off)
+    let sealed: str = conduit_aead_seal(key, b_in.seq + 1, t, stream, item_id, salt_label, plaintext)
+    return conduit_publish(b_in, t, stream, sealed)
+}
+
+pub fn conduit_keyed_root_tag(b: ConduitBroker, key: secret[bytes[32]]) -> str {
+    let root: str = conduit_merkle_current_root(b)
+    let msg: str = str_concat(str_concat("CND1ROOT|", i64_to_str(b.seq)), str_concat("|", root))
+    return conduit_keyed_blake2b_tag(key, msg)
+}
+
+// --- Phase 2: Incremental Cryptographically-Verified WAL Replication --------
+
+pub fn conduit_replicate_from(b: ConduitBroker, since_seq: i64) -> res[str, str]
+    uses [FS.Read]
+{
+    if !fs_exists(b.wal_path) {
+        return Ok("")
+    }
+    let wraw: res[str, str] = fs_read(b.wal_path)
+    match wraw {
+        Err(e) => return Err(e),
+        Ok(wbuf) => {
+            let wlen: i64 = str_len(wbuf)
+            let mut pos: i64 = 0
+            let mut out: str = ""
+            while pos < wlen {
+                let dec: LogDecodeResult = log_decode_frame(wbuf, pos)
+                if !dec.ok {
+                    return Err("source WAL corrupt during replication export")
+                }
+                let f: LogFrame = dec.frame
+                if f.seq > since_seq {
+                    out = str_concat(out, str_slice(wbuf, pos, f.end_pos))
+                }
+                pos = f.end_pos
+            }
+            return Ok(out)
+        }
+    }
+    return Err("unreachable")
+}
+
+pub fn conduit_apply_replication_chunk(b_in: ConduitBroker, chunk: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let clen: i64 = str_len(chunk)
+    if clen == 0 {
+        return Ok(b_in)
+    }
+    // Pass 1: cryptographically validate every frame BEFORE touching disk
+    let mut pos: i64 = 0
+    let mut exp_seq: i64 = b_in.seq + 1
+    let mut exp_prev: str = b_in.last_leaf
+    while pos < clen {
+        let dec: LogDecodeResult = log_decode_frame(chunk, pos)
+        if !dec.ok {
+            return Err("replication rejected: corrupt or tampered frame")
+        }
+        let f: LogFrame = dec.frame
+        if f.seq != exp_seq {
+            return Err("replication rejected: sequence gap or out-of-order frame")
+        }
+        if !ct_eq(f.prev_hex, exp_prev) {
+            return Err("replication rejected: broken BLAKE2b hash chain")
+        }
+        exp_prev = f.leaf_hex
+        exp_seq = exp_seq + 1
+        pos = f.end_pos
+    }
+
+    // Pass 2: repair any torn tail, durably append validated chunk, and apply in memory
+    let repaired: res[ConduitBroker, str] = repair_torn_tail_if_needed(b_in)
+    match repaired {
+        Err(e) => return Err(e),
+        Ok(b0) => {
+            let ap: res[i64, str] = fs_append(b0.wal_path, chunk)
+            match ap {
+                Err(e) => return Err(str_concat("replication WAL append failed: ", e)),
+                Ok(_) => {
+                    let mut b: ConduitBroker = b0
+                    let mut p2: i64 = 0
+                    while p2 < clen {
+                        let d2: LogDecodeResult = log_decode_frame(chunk, p2)
+                        if !d2.ok {
+                            return Err("internal replication decode error")
+                        }
+                        b = apply_frame_in_mem(b, d2.frame)
+                        p2 = d2.frame.end_pos
+                    }
+                    b.wal_valid_len = b.wal_valid_len + clen
+                    return Ok(b)
+                }
+            }
+        }
+    }
+    return Err("unreachable")
 }

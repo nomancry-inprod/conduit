@@ -27,7 +27,8 @@ pub fn http_extract_body(raw_req: str) -> str {
 }
 
 pub fn http_resp(status: i64, content_type: str, body: str) -> str {
-    let reason: str = http_status_reason(status)
+    let mut reason: str = http_status_reason(status)
+    if status == 409 { reason = "Conflict" }
     let mut r: str = "HTTP/1.1 "
     r = str_concat(r, i64_to_str(status))
     r = str_concat(r, " ")
@@ -75,7 +76,47 @@ pub fn extract_query_param(raw_path: str, key: str, fallback: str) -> str {
     return fallback
 }
 
+pub fn http_extract_header(raw_req: str, header_name: str) -> str {
+    let prefix: str = str_concat(header_name, ":")
+    let plen: i64 = str_len(prefix)
+    let n: i64 = str_len(raw_req)
+    let mut pos: i64 = 0
+    while pos < n {
+        let eol: i64 = find_char(raw_req, "\n", pos)
+        let mut end: i64 = n
+        if eol >= 0 { end = eol }
+        let line: str = str_trim(str_slice(raw_req, pos, end))
+        if str_len(line) == 0 {
+            return ""
+        }
+        if str_len(line) >= plen && str_eq(str_slice(line, 0, plen), prefix) {
+            return str_trim(str_slice(line, plen, str_len(line)))
+        }
+        if eol < 0 { return "" }
+        pos = eol + 1
+    }
+    return ""
+}
+
+pub fn http_verify_bearer(raw_req: str, expected_token: str) -> bool {
+    if str_len(expected_token) == 0 {
+        return true
+    }
+    let auth: str = http_extract_header(raw_req, "Authorization")
+    if !str_starts_with(auth, "Bearer ") {
+        return false
+    }
+    let provided: str = str_slice(auth, 7, str_len(auth))
+    return ct_eq(provided, expected_token)
+}
+
 pub fn conduit_http_dispatch(b_in: ConduitBroker, raw_req: str) -> HttpDispatchResult
+    uses [FS.Read, FS.Write, Clock]
+{
+    return conduit_http_dispatch_auth(b_in, raw_req, "")
+}
+
+pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token: str) -> HttpDispatchResult
     uses [FS.Read, FS.Write, Clock]
 {
     let method: str = http_parse_method(raw_req)
@@ -96,8 +137,37 @@ pub fn conduit_http_dispatch(b_in: ConduitBroker, raw_req: str) -> HttpDispatchR
         }
         return HttpDispatchResult {
             broker: b_in,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.1.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.2.0\"}"),
         }
+    }
+
+    if !http_verify_bearer(raw_req, auth_token) {
+        return HttpDispatchResult {
+            broker: b_in,
+            response: http_json_resp(401, "{\"ok\":false,\"error\":\"unauthorized\"}"),
+        }
+    }
+
+    if str_eq(path, "/replicate") {
+        if str_eq(method, "GET") {
+            let since: i64 = parse_i64(extract_query_param(raw_path, "since", "0"))
+            let rr: res[str, str] = conduit_replicate_from(b_in, since)
+            match rr {
+                Ok(chunk) => return HttpDispatchResult { broker: b_in, response: http_resp(200, "text/plain", chunk) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(500, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+        if str_eq(method, "POST") {
+            let ar: res[ConduitBroker, str] = conduit_apply_replication_chunk(b_in, body)
+            match ar {
+                Ok(nb) => {
+                    let j: str = str_concat(str_concat("{\"ok\":true,\"seq\":", i64_to_str(nb.seq)), "}")
+                    return HttpDispatchResult { broker: nb, response: http_json_resp(200, j) }
+                }
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(409, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+        return HttpDispatchResult { broker: b_in, response: http_json_resp(405, "{\"ok\":false,\"error\":\"method not allowed\"}") }
     }
 
     if str_eq(path, "/metrics") && str_eq(method, "GET") {
@@ -228,7 +298,7 @@ pub fn conduit_http_dispatch(b_in: ConduitBroker, raw_req: str) -> HttpDispatchR
     }
 }
 
-pub fn conduit_serve(b_in: ConduitBroker, host: str, port: i64, max_reqs: i64, timeout_ms: i64) -> res[i64, str]
+pub fn conduit_serve(b_in: ConduitBroker, host: str, port: i64, max_reqs: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
     uses [IO, FS.Read, FS.Write, Clock, Net.Listen]
 {
     let mut b: ConduitBroker = b_in
@@ -246,7 +316,7 @@ pub fn conduit_serve(b_in: ConduitBroker, host: str, port: i64, max_reqs: i64, t
             let _rc: i64 = http_set_sock_timeouts(cli_fd, timeout_ms, timeout_ms)
             let raw_req: str = reactor_recv_nb(cli_fd, 65536)
             if str_len(raw_req) > 0 {
-                let disp: HttpDispatchResult = conduit_http_dispatch(b, raw_req)
+                let disp: HttpDispatchResult = conduit_http_dispatch_auth(b, raw_req, auth_token)
                 b = disp.broker
                 let _wr: res[i64, str] = tcp_write_all_timeout(cli_fd, disp.response, timeout_ms)
                 served = served + 1
