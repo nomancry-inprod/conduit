@@ -65,6 +65,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
     let empty_pri: map[str, i64] = map[str, i64]()
     let empty_deps: map[str, str] = map[str, str]()
     let empty_exp: map[str, i64] = map[str, i64]()
+    let empty_prog: map[str, str] = map[str, str]()
     let empty_paused: map[str, bool] = map[str, bool]()
     let empty_schemas: map[str, str] = map[str, str]()
     let empty_sret: map[str, i64] = map[str, i64]()
@@ -90,6 +91,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         job_priorities: empty_pri,
         job_deps: empty_deps,
         job_expires_at: empty_exp,
+        job_progress: empty_prog,
         queue_paused: empty_paused,
         queue_paused_keys_nl: "",
         queue_schemas: empty_schemas,
@@ -120,6 +122,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         extended_total: 0,
         replayed_total: 0,
         expired_total: 0,
+        cancelled_total: 0,
         torn_tail: false,
         wal_valid_len: 0,
         next_job_num: 1,
@@ -664,6 +667,33 @@ pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {
         b.stream_retention_keys_nl = nl_add_unique(b.stream_retention_keys_nl, skey)
     }
 
+    if str_eq(f.op, "CANCEL") {
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let prev_opt: opt[str] = b.jobs.get(jkey)
+        match prev_opt {
+            Some(prev) => {
+                let att: i64 = job_field_attempt(prev)
+                let max_r: i64 = job_field_max_retries(prev)
+                let avail: i64 = job_field_available_at(prev)
+                let pay: str = job_field_payload(prev)
+                let rec: str = pack_job("cancelled", att, max_r, avail, 0, "", f.meta, pay)
+                let mut jm: map[str, str] = b.jobs
+                jm.set(jkey, rec)
+                b.jobs = jm
+                b.cancelled_total = b.cancelled_total + 1
+            }
+            None => {}
+        }
+    }
+
+    if str_eq(f.op, "PROG") {
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let pv: str = str_concat(str_concat(f.meta, "|"), f.payload)
+        let mut pm: map[str, str] = b.job_progress
+        pm.set(jkey, pv)
+        b.job_progress = pm
+    }
+
     if str_eq(f.op, "REPLAY") {
         let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
         let prev_opt: opt[str] = b.jobs.get(jkey)
@@ -871,6 +901,11 @@ pub fn load_snapshot_buf(b_in: ConduitBroker, buf: str) -> res[ConduitBroker, st
             srm.set(key, parse_i64(val))
             b.stream_retention = srm
             b.stream_retention_keys_nl = nl_add_unique(b.stream_retention_keys_nl, key)
+        }
+        if str_eq(kind, "JPRO") {
+            let mut pm: map[str, str] = b.job_progress
+            pm.set(key, val)
+            b.job_progress = pm
         }
         pos = p_nl + 1
     }
@@ -1396,6 +1431,229 @@ pub fn conduit_sweep_expired(b_in: ConduitBroker, tenant: str) -> SweepOutcome
         i = i + 1
     }
     return SweepOutcome { broker: b, expired: count, err: "" }
+}
+
+pub fn conduit_enqueue_batch(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue: str,
+    payloads_nl: str,
+    priority: i64,
+    delay_ms: i64,
+    max_retries: i64,
+    expires_in_ms: i64
+) -> BatchEnqueueOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) {
+        return BatchEnqueueOutcome { broker: b_in, count: 0, job_ids_json: "[]", err: "invalid queue name" }
+    }
+    let t: str = norm_tenant(tenant)
+    let qkey: str = scoped_stream_key(t, queue)
+    let req_schema: str = b_in.queue_schemas.get(qkey).unwrap_or("")
+    let total: i64 = str_len(payloads_nl)
+
+    // Pass 1: atomic pre-validation of all payloads before touching WAL
+    let mut pos: i64 = 0
+    let mut valid_count: i64 = 0
+    while pos < total {
+        let nl: i64 = find_char(payloads_nl, "\n", pos)
+        let mut end: i64 = total
+        if nl >= 0 { end = nl }
+        let line: str = str_trim(str_slice(payloads_nl, pos, end))
+        if str_len(line) > 0 {
+            if str_len(req_schema) > 0 {
+                let sv: res[bool, str] = validate_payload_schema(line, req_schema)
+                match sv {
+                    Err(se) => return BatchEnqueueOutcome { broker: b_in, count: 0, job_ids_json: "[]", err: se },
+                    Ok(_) => {}
+                }
+            }
+            valid_count = valid_count + 1
+        }
+        if nl < 0 { pos = total } else { pos = nl + 1 }
+    }
+    if valid_count == 0 {
+        return BatchEnqueueOutcome { broker: b_in, count: 0, job_ids_json: "[]", err: "empty batch" }
+    }
+
+    // Pass 2: durably enqueue every validated payload
+    let mut b: ConduitBroker = b_in
+    let mut ids: str = "["
+    let mut count: i64 = 0
+    let mut p2: i64 = 0
+    while p2 < total {
+        let nl: i64 = find_char(payloads_nl, "\n", p2)
+        let mut end: i64 = total
+        if nl >= 0 { end = nl }
+        let line: str = str_trim(str_slice(payloads_nl, p2, end))
+        if str_len(line) > 0 {
+            let enq: EnqueueOutcome = conduit_enqueue_full(b, t, queue, line, priority, delay_ms, max_retries, "", "", expires_in_ms)
+            if str_len(enq.err) > 0 {
+                return BatchEnqueueOutcome { broker: enq.broker, count: count, job_ids_json: str_concat(ids, "]"), err: enq.err }
+            }
+            b = enq.broker
+            if count > 0 { ids = str_concat(ids, ",") }
+            ids = str_concat(ids, json_quote(enq.job_id))
+            count = count + 1
+        }
+        if nl < 0 { p2 = total } else { p2 = nl + 1 }
+    }
+    return BatchEnqueueOutcome { broker: b, count: count, job_ids_json: str_concat(ids, "]"), err: "" }
+}
+
+pub fn conduit_cancel_job(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue: str,
+    job_id: str,
+    reason: str
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) { return Err("invalid queue name") }
+    let t: str = norm_tenant(tenant)
+    let jkey: str = scoped_job_key(t, queue, job_id)
+    let rec_opt: opt[str] = b_in.jobs.get(jkey)
+    match rec_opt {
+        None => return Err("job not found"),
+        Some(rec) => {
+            let st: str = job_field_state(rec)
+            if str_eq(st, "done") || str_eq(st, "cancelled") {
+                return Err(str_concat("cannot cancel job in state: ", st))
+            }
+            let clean_r: str = str_replace(reason, "|", "/")
+            return append_op(b_in, "CANCEL", t, queue, job_id, "", clean_r)
+        }
+    }
+    return Err("unreachable")
+}
+
+pub fn conduit_purge_queue(b_in: ConduitBroker, tenant: str, queue: str) -> PurgeOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) {
+        return PurgeOutcome { broker: b_in, purged: 0, err: "invalid queue name" }
+    }
+    let mut b: ConduitBroker = b_in
+    let t: str = norm_tenant(tenant)
+    let prefix: str = str_concat(str_concat(t, "::"), str_concat(queue, "::"))
+    let plen: i64 = str_len(prefix)
+    let n: i64 = nl_count(b.job_ids_nl)
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let jkey: str = nl_at(b.job_ids_nl, i)
+        if str_starts_with(jkey, prefix) {
+            let rec_opt: opt[str] = b.jobs.get(jkey)
+            match rec_opt {
+                Some(rec) => {
+                    if str_eq(job_field_state(rec), "ready") {
+                        let jid: str = str_slice(jkey, plen, str_len(jkey))
+                        let cr: res[ConduitBroker, str] = append_op(b, "CANCEL", t, queue, jid, "", "queue_purge")
+                        match cr {
+                            Ok(nb) => {
+                                b = nb
+                                count = count + 1
+                            }
+                            Err(err_s) => return PurgeOutcome { broker: b, purged: count, err: err_s },
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        i = i + 1
+    }
+    return PurgeOutcome { broker: b, purged: count, err: "" }
+}
+
+pub fn conduit_report_progress(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue: str,
+    job_id: str,
+    worker_id: str,
+    pct: i64,
+    note: str
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) || !is_safe_ident(worker_id) {
+        return Err("invalid queue or worker id")
+    }
+    let t: str = norm_tenant(tenant)
+    let jkey: str = scoped_job_key(t, queue, job_id)
+    let rec_opt: opt[str] = b_in.jobs.get(jkey)
+    match rec_opt {
+        None => return Err("job not found"),
+        Some(rec) => {
+            if !str_eq(job_field_state(rec), "leased") {
+                return Err("job is not currently leased")
+            }
+            if !ct_eq(job_field_worker(rec), worker_id) {
+                return Err("lease owned by a different worker")
+            }
+            let mut clamped: i64 = pct
+            if clamped < 0 { clamped = 0 }
+            if clamped > 100 { clamped = 100 }
+            return append_op(b_in, "PROG", t, queue, job_id, note, i64_to_str(clamped))
+        }
+    }
+    return Err("unreachable")
+}
+
+pub fn conduit_job_inspect_json(b: ConduitBroker, tenant: str, queue: str, job_id: str) -> str {
+    let t: str = norm_tenant(tenant)
+    let jkey: str = scoped_job_key(t, queue, job_id)
+    let rec_opt: opt[str] = b.jobs.get(jkey)
+    match rec_opt {
+        None => return "{\"ok\":false,\"error\":\"job not found\"}",
+        Some(rec) => {
+            let st: str = job_field_state(rec)
+            let att: i64 = job_field_attempt(rec)
+            let pri: i64 = b.job_priorities.get(jkey).unwrap_or(5)
+            let worker: str = job_field_worker(rec)
+            let reason: str = job_field_reason(rec)
+            let deps: str = b.job_deps.get(jkey).unwrap_or("")
+            let exp_at: i64 = b.job_expires_at.get(jkey).unwrap_or(0)
+            let pv: str = b.job_progress.get(jkey).unwrap_or("")
+            let mut pct: i64 = 0
+            let mut note: str = ""
+            if str_len(pv) > 0 {
+                let sep: i64 = find_char(pv, "|", 0)
+                if sep >= 0 {
+                    pct = parse_i64(str_slice(pv, 0, sep))
+                    note = str_slice(pv, sep + 1, str_len(pv))
+                }
+            }
+            let mut j: str = "{\"ok\":true,\"job_id\":"
+            j = str_concat(j, json_quote(job_id))
+            j = str_concat(j, ",\"queue\":")
+            j = str_concat(j, json_quote(queue))
+            j = str_concat(j, ",\"state\":")
+            j = str_concat(j, json_quote(st))
+            j = str_concat(j, ",\"attempt\":")
+            j = str_concat(j, i64_to_str(att))
+            j = str_concat(j, ",\"priority\":")
+            j = str_concat(j, i64_to_str(pri))
+            j = str_concat(j, ",\"worker\":")
+            j = str_concat(j, json_quote(worker))
+            j = str_concat(j, ",\"reason\":")
+            j = str_concat(j, json_quote(reason))
+            j = str_concat(j, ",\"progress_pct\":")
+            j = str_concat(j, i64_to_str(pct))
+            j = str_concat(j, ",\"progress_note\":")
+            j = str_concat(j, json_quote(note))
+            j = str_concat(j, ",\"deps\":")
+            j = str_concat(j, json_quote(deps))
+            j = str_concat(j, ",\"expires_at_ms\":")
+            j = str_concat(j, i64_to_str(exp_at))
+            j = str_concat(j, "}")
+            return j
+        }
+    }
+    return "{\"ok\":false,\"error\":\"unreachable\"}"
 }
 
 pub fn pack_lease_token(tenant: str, queue: str, job_id: str) -> str {
@@ -1960,6 +2218,10 @@ pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
         if exp_v > 0 {
             snap = str_concat(snap, snap_encode_entry("JEXP", jkey, i64_to_str(exp_v)))
         }
+        let pro_v: str = b.job_progress.get(jkey).unwrap_or("")
+        if str_len(pro_v) > 0 {
+            snap = str_concat(snap, snap_encode_entry("JPRO", jkey, pro_v))
+        }
         pi = pi + 1
     }
 
@@ -2058,6 +2320,8 @@ pub fn conduit_prometheus_metrics(b: ConduitBroker) -> str {
     m = str_concat(m, i64_to_str(b.cluster.commit_seq))
     m = str_concat(m, "\n# HELP conduit_jobs_expired_total Total jobs expired by TTL\n# TYPE conduit_jobs_expired_total counter\nconduit_jobs_expired_total ")
     m = str_concat(m, i64_to_str(b.expired_total))
+    m = str_concat(m, "\n# HELP conduit_jobs_cancelled_total Total jobs cancelled or purged\n# TYPE conduit_jobs_cancelled_total counter\nconduit_jobs_cancelled_total ")
+    m = str_concat(m, i64_to_str(b.cancelled_total))
     m = str_concat(m, "\n")
     return m
 }

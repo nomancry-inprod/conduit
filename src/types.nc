@@ -105,6 +105,7 @@ pub struct ConduitBroker {
     job_priorities: map[str, i64],
     job_deps: map[str, str],
     job_expires_at: map[str, i64],
+    job_progress: map[str, str],
     queue_paused: map[str, bool],
     queue_paused_keys_nl: str,
     queue_schemas: map[str, str],
@@ -147,6 +148,7 @@ pub struct ConduitBroker {
     extended_total: i64,
     replayed_total: i64,
     expired_total: i64,
+    cancelled_total: i64,
 
     // Crash recovery state
     torn_tail: bool,
@@ -157,5 +159,18 @@ pub struct ConduitBroker {
 pub struct SweepOutcome {
     broker: ConduitBroker,
     expired: i64,
+    err: str,
+}
+
+pub struct BatchEnqueueOutcome {
+    broker: ConduitBroker,
+    count: i64,
+    job_ids_json: str,
+    err: str,
+}
+
+pub struct PurgeOutcome {
+    broker: ConduitBroker,
+    purged: i64,
     err: str,
 }

@@ -323,3 +323,25 @@ pub fn client_set_schema(c: ConduitClient, queue: str, required_csv: str) -> res
     }
     return Err("unreachable")
 }
+
+pub fn client_report_progress(
+    c: ConduitClient,
+    queue: str,
+    job_id: str,
+    worker_id: str,
+    pct: i64,
+    note: str
+) -> res[ConduitClient, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let pr: res[ConduitBroker, str] = conduit_report_progress(c.broker, c.tenant, queue, job_id, worker_id, pct, note)
+    match pr {
+        Ok(nb) => return Ok(ConduitClient { tenant: c.tenant, broker: nb }),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
+}
+
+pub fn client_job_inspect(c: ConduitClient, queue: str, job_id: str) -> str {
+    return conduit_job_inspect_json(c.broker, c.tenant, queue, job_id)
+}

@@ -559,6 +559,69 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         }
     }
 
+    if str_eq(op, "CANCEL") {
+        let queue: str = tok_at(cmd, 1)
+        let jid: str = tok_at(cmd, 2)
+        let mut reason: str = rest_after_keyword(cmd, "REASON")
+        if str_len(reason) == 0 { reason = "user_cancel" }
+        let cr: res[ConduitBroker, str] = conduit_cancel_job(b_in, tenant, queue, jid, reason)
+        match cr {
+            Ok(nb) => return CqlExecResult { broker: nb, res: cql_ok(200, str_concat(str_concat("{\"ok\":true,\"cancelled\":", json_quote(jid)), "}")) },
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+        }
+    }
+
+    if str_eq(op, "PURGE") {
+        let queue: str = tok_at(cmd, 1)
+        let po: PurgeOutcome = conduit_purge_queue(b_in, tenant, queue)
+        if str_len(po.err) > 0 {
+            return CqlExecResult { broker: po.broker, res: cql_err(400, po.err) }
+        }
+        return CqlExecResult { broker: po.broker, res: cql_ok(200, str_concat(str_concat("{\"ok\":true,\"purged\":", i64_to_str(po.purged)), "}")) }
+    }
+
+    if str_eq(op, "PROGRESS") {
+        let queue: str = tok_at(cmd, 1)
+        let jid: str = tok_at(cmd, 2)
+        let mut worker: str = "worker_default"
+        let mut pct: i64 = 0
+        let note: str = rest_after_keyword(cmd, "NOTE")
+        let mut ti: i64 = 3
+        while str_len(tok_at(cmd, ti)) > 0 {
+            let t: str = tok_at(cmd, ti)
+            if str_eq(t, "WORKER") {
+                worker = tok_at(cmd, ti + 1)
+                ti = ti + 2
+            } else {
+                if str_eq(t, "PCT") {
+                    pct = parse_i64(tok_at(cmd, ti + 1))
+                    ti = ti + 2
+                } else {
+                    ti = ti + 1
+                }
+            }
+        }
+        let pr: res[ConduitBroker, str] = conduit_report_progress(b_in, tenant, queue, jid, worker, pct, note)
+        match pr {
+            Ok(nb) => return CqlExecResult { broker: nb, res: cql_ok(200, str_concat(str_concat("{\"ok\":true,\"job_id\":", json_quote(jid)), str_concat(",\"pct\":", str_concat(i64_to_str(pct), "}")))) },
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+        }
+    }
+
+    if str_eq(op, "JOB") {
+        let sub: str = tok_at(cmd, 1)
+        if str_eq(sub, "INSPECT") {
+            let queue: str = tok_at(cmd, 2)
+            let jid: str = tok_at(cmd, 3)
+            let j: str = conduit_job_inspect_json(b_in, tenant, queue, jid)
+            if str_contains(j, "\"ok\":false") {
+                return CqlExecResult { broker: b_in, res: CmdResult { ok: false, status: 404, body_json: j, err: "job not found" } }
+            }
+            return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected JOB INSPECT <queue> <job_id>") }
+    }
+
     if str_eq(op, "PAUSE") {
         let queue: str = tok_at(cmd, 1)
         let pr: res[ConduitBroker, str] = conduit_pause_queue(b_in, tenant, queue)

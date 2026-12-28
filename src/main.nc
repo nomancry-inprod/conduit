@@ -14,7 +14,7 @@ import cluster
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.5.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v0.6.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
@@ -1005,4 +1005,118 @@ pub fn test_v05_http_pause_schema_sweep_routes()
     let sw_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /sweep HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = sw_r.broker
     assert(str_contains(sw_r.response, "200 OK"))
+}
+
+pub fn test_batch_enqueue_and_atomic_schema_reject()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_batch_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    b = conduit_set_schema(b, "batch", "items", "sku").unwrap_or(b)
+    let seq_before: i64 = b.seq
+
+    // Batch with 1 bad item rejects atomically (0 frames written!)
+    let bad_batch: BatchEnqueueOutcome = conduit_enqueue_batch(b, "batch", "items", "{\"sku\":\"A\"}\n{\"missing\":1}\n{\"sku\":\"C\"}", 7, 0, 3, 0)
+    b = bad_batch.broker
+    assert(str_len(bad_batch.err) > 0)
+    assert(bad_batch.count == 0)
+    assert(b.seq == seq_before)
+
+    // Valid batch of 3 enqueues all 3 atomically
+    let ok_batch: BatchEnqueueOutcome = conduit_enqueue_batch(b, "batch", "items", "{\"sku\":\"A\"}\n{\"sku\":\"B\"}\n{\"sku\":\"C\"}", 7, 0, 3, 0)
+    b = ok_batch.broker
+    assert(str_len(ok_batch.err) == 0)
+    assert(ok_batch.count == 3)
+    assert(str_contains(ok_batch.job_ids_json, "job_3"))
+    assert(conduit_stats(b).ready_jobs == 3)
+}
+
+pub fn test_job_cancel_and_queue_purge()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_cancel_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let e1: EnqueueOutcome = conduit_enqueue(b, "ops", "q1", "j1", 0, 3, "")
+    b = e1.broker
+    let e2: EnqueueOutcome = conduit_enqueue(b, "ops", "q1", "j2", 0, 3, "")
+    b = e2.broker
+    let e3: EnqueueOutcome = conduit_enqueue(b, "ops", "q1", "j3", 0, 3, "")
+    b = e3.broker
+
+    b = conduit_cancel_job(b, "ops", "q1", e1.job_id, "duplicate_req").unwrap_or(b)
+    assert(b.cancelled_total == 1)
+
+    let po: PurgeOutcome = conduit_purge_queue(b, "ops", "q1")
+    b = po.broker
+    assert(str_len(po.err) == 0)
+    assert(po.purged == 2)
+    assert(b.cancelled_total == 3)
+
+    // Reopen from WAL confirms 0 ready jobs remain
+    b = conduit_open(dir).unwrap_or(b)
+    assert(conduit_stats(b).ready_jobs == 0)
+}
+
+pub fn test_worker_progress_checkpoint_and_inspect()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_prog_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let e1: EnqueueOutcome = conduit_enqueue(b, "ml", "train", "epoch_job", 0, 3, "")
+    b = e1.broker
+    let lo: LeaseOutcome = conduit_lease_open(b, "ml", "train", "gpu_w1", 30000)
+    b = lo.broker
+    assert(lo.info.found)
+
+    // Intruder worker cannot overwrite progress
+    let bad_p: res[ConduitBroker, str] = conduit_report_progress(b, "ml", "train", lo.info.job_id, "gpu_w2", 80, "hijack")
+    assert(bad_p.is_err())
+
+    // Owner worker saves checkpoint -> persists across compaction + reopen
+    b = conduit_report_progress(b, "ml", "train", lo.info.job_id, "gpu_w1", 65, "epoch=13/20").unwrap_or(b)
+    b = conduit_compact(b).unwrap_or(b)
+    b = conduit_open(dir).unwrap_or(b)
+
+    let insp: str = conduit_job_inspect_json(b, "ml", "train", lo.info.job_id)
+    assert(str_contains(insp, "\"state\":\"leased\""))
+    assert(str_contains(insp, "\"progress_pct\":65"))
+    assert(str_contains(insp, "\"progress_note\":\"epoch=13/20\""))
+
+    let ls: DeliveryLease = conduit_lease_begin("ml", lo.info)
+    b = conduit_ack(b, ls).unwrap_or(b)
+}
+
+pub fn test_v06_http_batch_progress_cancel_purge_routes()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_v06http_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let br: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/etl/enqueue_batch?priority=8 HTTP/1.1\r\nHost: localhost\r\n\r\na\nb\nc")
+    b = br.broker
+    assert(str_contains(br.response, "200 OK"))
+    assert(str_contains(br.response, "\"count\":3"))
+
+    let lr: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/etl/lease?worker=w_etl HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = lr.broker
+    assert(str_contains(lr.response, "200 OK"))
+
+    let pr: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/etl/progress/job_1?worker=w_etl&pct=40 HTTP/1.1\r\nHost: localhost\r\n\r\nchunk_4")
+    b = pr.broker
+    assert(str_contains(pr.response, "200 OK"))
+
+    let ir: HttpDispatchResult = conduit_http_dispatch(b, "GET /queues/etl/job/job_1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = ir.broker
+    assert(str_contains(ir.response, "\"progress_pct\":40"))
+    assert(str_contains(ir.response, "\"progress_note\":\"chunk_4\""))
+
+    let cr: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/etl/cancel/job_2?reason=skip HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = cr.broker
+    assert(str_contains(cr.response, "200 OK"))
+
+    let pur: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/etl/purge HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = pur.broker
+    assert(str_contains(pur.response, "\"purged\":1"))
 }
