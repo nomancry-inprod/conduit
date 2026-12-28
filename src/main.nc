@@ -14,7 +14,7 @@ import cluster
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.4.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v0.5.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
@@ -868,4 +868,141 @@ pub fn test_client_sdk_dag_workflow_end_to_end()
     assert(str_eq(l2.info.job_id, r2.job_id))
     let ls2: DeliveryLease = client_begin_lease(c, l2.info)
     c = client_ack(c, ls2).unwrap_or(c)
+}
+
+pub fn test_job_ttl_expiry_and_sweep()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_ttl_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let e1: EnqueueOutcome = conduit_enqueue_full(b, "ttl", "ephemeral", "short_lived", 5, 0, 3, "", "", 1)
+    b = e1.broker
+    let e2: EnqueueOutcome = conduit_enqueue_full(b, "ttl", "ephemeral", "long_lived", 5, 0, 3, "", "", 60000)
+    b = e2.broker
+
+    // Wait 5ms so e1 expires while e2 remains valid
+    let start: i64 = clock_now_ms()
+    while clock_now_ms() < start + 5 {}
+
+    // Lease skips expired e1 and dispatches e2
+    let lo: LeaseOutcome = conduit_lease_open(b, "ttl", "ephemeral", "w_ttl", 5000)
+    b = lo.broker
+    assert(lo.info.found && str_eq(lo.info.job_id, e2.job_id))
+    let ls: DeliveryLease = conduit_lease_begin("ttl", lo.info)
+    b = conduit_ack(b, ls).unwrap_or(b)
+
+    // Sweep transitions expired e1 durably
+    let sw: SweepOutcome = conduit_sweep_expired(b, "ttl")
+    b = sw.broker
+    assert(str_len(sw.err) == 0)
+    assert(sw.expired == 1)
+    assert(b.expired_total == 1)
+
+    // Compact + reopen preserves expired state
+    b = conduit_compact(b).unwrap_or(b)
+    b = conduit_open(dir).unwrap_or(b)
+    let st: BrokerStats = conduit_stats(b)
+    assert(st.ready_jobs == 0)
+    assert(st.done_jobs == 1)
+}
+
+pub fn test_queue_pause_resume_and_persistence()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_pause_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let e1: EnqueueOutcome = conduit_enqueue(b, "ops", "billing", "inv_1", 0, 3, "")
+    b = e1.broker
+    b = conduit_pause_queue(b, "ops", "billing").unwrap_or(b)
+
+    // Persist pause across snapshot + reopen
+    b = conduit_compact(b).unwrap_or(b)
+    b = conduit_open(dir).unwrap_or(b)
+
+    // Enqueue still works while paused, but lease returns paused=true
+    let e2: EnqueueOutcome = conduit_enqueue(b, "ops", "billing", "inv_2", 0, 3, "")
+    b = e2.broker
+    assert(str_len(e2.err) == 0)
+
+    let l_paused: LeaseOutcome = conduit_lease_open(b, "ops", "billing", "w1", 5000)
+    b = l_paused.broker
+    assert(!l_paused.info.found && l_paused.info.paused)
+
+    // Resume restores lease dispatch immediately
+    b = conduit_resume_queue(b, "ops", "billing").unwrap_or(b)
+    let l_ok: LeaseOutcome = conduit_lease_open(b, "ops", "billing", "w1", 5000)
+    b = l_ok.broker
+    assert(l_ok.info.found && !l_ok.info.paused)
+    let ls: DeliveryLease = conduit_lease_begin("ops", l_ok.info)
+    b = conduit_ack(b, ls).unwrap_or(b)
+}
+
+pub fn test_payload_schema_validation_and_stream_retention()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_schema_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    b = conduit_set_schema(b, "shop", "orders", "order_id,amount").unwrap_or(b)
+    b = conduit_set_stream_retention(b, "shop", "audit", 2).unwrap_or(b)
+
+    // Persist schema + retention across reopen
+    b = conduit_open(dir).unwrap_or(b)
+
+    let bad_nonjson: EnqueueOutcome = conduit_enqueue(b, "shop", "orders", "plain_text", 0, 3, "")
+    assert(str_len(bad_nonjson.err) > 0)
+    let bad_missing: EnqueueOutcome = conduit_enqueue(b, "shop", "orders", "{\"order_id\":\"o1\"}", 0, 3, "")
+    assert(str_contains(bad_missing.err, "amount"))
+    let good: EnqueueOutcome = conduit_enqueue(b, "shop", "orders", "{\"order_id\":\"o1\",\"amount\":99}", 0, 3, "")
+    b = good.broker
+    assert(str_len(good.err) == 0)
+
+    // Publish 4 events to retention=2 stream -> only offsets 3 and 4 remain
+    b = conduit_publish(b, "shop", "audit", "ev1").unwrap_or(b)
+    b = conduit_publish(b, "shop", "audit", "ev2").unwrap_or(b)
+    b = conduit_publish(b, "shop", "audit", "ev3").unwrap_or(b)
+    b = conduit_publish(b, "shop", "audit", "ev4").unwrap_or(b)
+
+    let evs: str = conduit_stream_read_json(b, "shop", "audit", "g1", 10)
+    assert(!str_contains(evs, "ev1"))
+    assert(!str_contains(evs, "ev2"))
+    assert(str_contains(evs, "ev3"))
+    assert(str_contains(evs, "ev4"))
+}
+
+pub fn test_v05_http_pause_schema_sweep_routes()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_v05http_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let sch_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/pay/schema?required=tx_id HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = sch_r.broker
+    assert(str_contains(sch_r.response, "200 OK"))
+
+    let bad_enq: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/pay/enqueue HTTP/1.1\r\nHost: localhost\r\n\r\n{\"other\":1}")
+    b = bad_enq.broker
+    assert(str_contains(bad_enq.response, "400 Bad Request"))
+
+    let ok_enq: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/pay/enqueue HTTP/1.1\r\nHost: localhost\r\n\r\n{\"tx_id\":\"t1\"}")
+    b = ok_enq.broker
+    assert(str_contains(ok_enq.response, "200 OK"))
+
+    let p_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/pay/pause HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = p_r.broker
+    assert(str_contains(p_r.response, "200 OK"))
+
+    let l_p: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/pay/lease?worker=w1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = l_p.broker
+    assert(str_contains(l_p.response, "503 Service Unavailable"))
+
+    let r_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/pay/resume HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = r_r.broker
+    assert(str_contains(r_r.response, "200 OK"))
+
+    let sw_r: HttpDispatchResult = conduit_http_dispatch(b, "POST /sweep HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = sw_r.broker
+    assert(str_contains(sw_r.response, "200 OK"))
 }

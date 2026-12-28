@@ -9,7 +9,7 @@ mod ui
 pub fn conduit_console_html() -> str {
     let mut h: str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     h = str_concat(h, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
-    h = str_concat(h, "<title>Conduit v0.4.0 — Live Broker Console</title><style>")
+    h = str_concat(h, "<title>Conduit v0.5.0 — Live Broker Console</title><style>")
     h = str_concat(h, ":root{--bg:#0b1020;--card:#131b31;--bd:#24304d;--tx:#e6edf7;--mut:#8fa3c4;--acc:#38bdf8;--ok:#34d399;--warn:#fbbf24;--err:#f87171}")
     h = str_concat(h, "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;padding:24px}")
     h = str_concat(h, ".wrap{max-width:1120px;margin:0 auto}.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:20px}")
@@ -22,8 +22,8 @@ pub fn conduit_console_html() -> str {
     h = str_concat(h, "button{background:var(--acc);color:#061221;border:0;border-radius:8px;padding:8px 14px;font-weight:700;cursor:pointer}button.sec{background:#1d2a49;color:var(--tx);border:1px solid var(--bd)}")
     h = str_concat(h, ".bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}pre{margin:10px 0 0;background:#0a0f1d;border:1px solid var(--bd);border-radius:8px;padding:12px;overflow:auto;max-height:280px;font:12px/1.45 ui-monospace,SFMono-Regular,monospace;color:#c7d7f4}")
     h = str_concat(h, "</style></head><body><div class=\"wrap\">")
-    h = str_concat(h, "<div class=\"top\"><div class=\"bar\"><h1>Conduit Broker Console</h1><span class=\"badge\">v0.4.0 · Pure NC</span></div>")
-    h = str_concat(h, "<div class=\"bar\"><input id=\"tok\" type=\"password\" placeholder=\"Bearer token (optional)\" style=\"width:210px\"><button onclick=\"refreshAll()\">Refresh</button><button class=\"sec\" onclick=\"runAction('/verify','GET')\">Verify WAL</button><button class=\"sec\" onclick=\"runAction('/compact','POST')\">Compact</button><button class=\"sec\" onclick=\"runAction('/cron/tick','POST')\">Cron Tick</button></div></div>")
+    h = str_concat(h, "<div class=\"top\"><div class=\"bar\"><h1>Conduit Broker Console</h1><span class=\"badge\">v0.5.0 · Pure NC</span></div>")
+    h = str_concat(h, "<div class=\"bar\"><input id=\"tok\" type=\"password\" placeholder=\"Bearer token (optional)\" style=\"width:210px\"><button onclick=\"refreshAll()\">Refresh</button><button class=\"sec\" onclick=\"runAction('/verify','GET')\">Verify WAL</button><button class=\"sec\" onclick=\"runAction('/compact','POST')\">Compact</button><button class=\"sec\" onclick=\"runAction('/cron/tick','POST')\">Cron Tick</button><button class=\"sec\" onclick=\"runAction('/sweep','POST')\">Sweep TTL</button></div></div>")
     h = str_concat(h, "<div class=\"grid\">")
     h = str_concat(h, "<div class=\"card\"><div class=\"k\">WAL Sequence</div><div class=\"v\" id=\"s_seq\">-</div></div>")
     h = str_concat(h, "<div class=\"card\"><div class=\"k\">Ready Jobs</div><div class=\"v\" id=\"s_ready\">-</div></div>")

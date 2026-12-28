@@ -179,6 +179,7 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         let mut priority: i64 = 5
         let mut idem_key: str = ""
         let mut deps_csv: str = ""
+        let mut expires_in_ms: i64 = 0
         let mut payload: str = rest_after_keyword(cmd, "PAYLOAD")
         let mut ti: i64 = 2
         let mut stop_opts: bool = false
@@ -207,10 +208,15 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
                                     deps_csv = tok_at(cmd, ti + 1)
                                     ti = ti + 2
                                 } else {
-                                    if str_len(payload) == 0 {
-                                        payload = rest_after_tok(cmd, ti - 1)
+                                    if str_eq(t, "EXPIRES_IN") {
+                                        expires_in_ms = parse_i64(tok_at(cmd, ti + 1))
+                                        ti = ti + 2
+                                    } else {
+                                        if str_len(payload) == 0 {
+                                            payload = rest_after_tok(cmd, ti - 1)
+                                        }
+                                        stop_opts = true
                                     }
-                                    stop_opts = true
                                 }
                             }
                         }
@@ -218,7 +224,7 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
                 }
             }
         }
-        let enq: EnqueueOutcome = conduit_enqueue_dag(b_in, tenant, queue, payload, priority, delay_ms, max_retries, idem_key, deps_csv)
+        let enq: EnqueueOutcome = conduit_enqueue_full(b_in, tenant, queue, payload, priority, delay_ms, max_retries, idem_key, deps_csv, expires_in_ms)
         if str_len(enq.err) > 0 {
             return CqlExecResult { broker: enq.broker, res: cql_err(400, enq.err) }
         }
@@ -252,6 +258,9 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
             }
         }
         let out: LeaseOutcome = conduit_lease_open(b_in, tenant, queue, worker, ttl_ms)
+        if out.info.paused {
+            return CqlExecResult { broker: out.broker, res: cql_err(503, "queue is paused") }
+        }
         if out.info.throttled {
             return CqlExecResult { broker: out.broker, res: cql_err(429, "rate limit exceeded") }
         }
@@ -548,6 +557,60 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
             }
             Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
         }
+    }
+
+    if str_eq(op, "PAUSE") {
+        let queue: str = tok_at(cmd, 1)
+        let pr: res[ConduitBroker, str] = conduit_pause_queue(b_in, tenant, queue)
+        match pr {
+            Ok(nb) => return CqlExecResult { broker: nb, res: cql_ok(200, str_concat(str_concat("{\"ok\":true,\"paused\":", json_quote(queue)), "}")) },
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+        }
+    }
+
+    if str_eq(op, "RESUME") {
+        let queue: str = tok_at(cmd, 1)
+        let rr: res[ConduitBroker, str] = conduit_resume_queue(b_in, tenant, queue)
+        match rr {
+            Ok(nb) => return CqlExecResult { broker: nb, res: cql_ok(200, str_concat(str_concat("{\"ok\":true,\"resumed\":", json_quote(queue)), "}")) },
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+        }
+    }
+
+    if str_eq(op, "SCHEMA") {
+        let sub: str = tok_at(cmd, 1)
+        if str_eq(sub, "SET") {
+            let queue: str = tok_at(cmd, 2)
+            let req: str = rest_after_keyword(cmd, "REQUIRED")
+            let sr: res[ConduitBroker, str] = conduit_set_schema(b_in, tenant, queue, req)
+            match sr {
+                Ok(nb) => return CqlExecResult { broker: nb, res: cql_ok(200, str_concat(str_concat("{\"ok\":true,\"queue\":", json_quote(queue)), str_concat(",\"required\":", str_concat(json_quote(req), "}")))) },
+                Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+            }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected SCHEMA SET <queue> REQUIRED <f1,f2>") }
+    }
+
+    if str_eq(op, "STREAM") {
+        let sub: str = tok_at(cmd, 1)
+        if str_eq(sub, "RETENTION") {
+            let stream: str = tok_at(cmd, 2)
+            let keep: i64 = parse_i64(tok_at(cmd, 3))
+            let sr: res[ConduitBroker, str] = conduit_set_stream_retention(b_in, tenant, stream, keep)
+            match sr {
+                Ok(nb) => return CqlExecResult { broker: nb, res: cql_ok(200, str_concat(str_concat("{\"ok\":true,\"stream\":", json_quote(stream)), str_concat(",\"max_events\":", str_concat(i64_to_str(keep), "}")))) },
+                Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+            }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected STREAM RETENTION <stream> <max_events>") }
+    }
+
+    if str_eq(op, "SWEEP") {
+        let sw: SweepOutcome = conduit_sweep_expired(b_in, tenant)
+        if str_len(sw.err) > 0 {
+            return CqlExecResult { broker: sw.broker, res: cql_err(500, sw.err) }
+        }
+        return CqlExecResult { broker: sw.broker, res: cql_ok(200, str_concat(str_concat("{\"ok\":true,\"expired\":", i64_to_str(sw.expired)), "}")) }
     }
 
     if str_eq(op, "DAG") {

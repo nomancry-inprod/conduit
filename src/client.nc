@@ -290,3 +290,36 @@ pub fn client_enqueue_dag(
 pub fn client_dag_status(c: ConduitClient, queue: str, job_id: str) -> str {
     return conduit_dag_status_json(c.broker, c.tenant, queue, job_id)
 }
+
+pub fn client_pause_queue(c: ConduitClient, queue: str) -> res[ConduitClient, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let pr: res[ConduitBroker, str] = conduit_pause_queue(c.broker, c.tenant, queue)
+    match pr {
+        Ok(nb) => return Ok(ConduitClient { tenant: c.tenant, broker: nb }),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
+}
+
+pub fn client_resume_queue(c: ConduitClient, queue: str) -> res[ConduitClient, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let rr: res[ConduitBroker, str] = conduit_resume_queue(c.broker, c.tenant, queue)
+    match rr {
+        Ok(nb) => return Ok(ConduitClient { tenant: c.tenant, broker: nb }),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
+}
+
+pub fn client_set_schema(c: ConduitClient, queue: str, required_csv: str) -> res[ConduitClient, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let sr: res[ConduitBroker, str] = conduit_set_schema(c.broker, c.tenant, queue, required_csv)
+    match sr {
+        Ok(nb) => return Ok(ConduitClient { tenant: c.tenant, broker: nb }),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
+}
