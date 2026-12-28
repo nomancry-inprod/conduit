@@ -3,6 +3,8 @@ mod main
 import types
 import merkle
 import log_codec
+import crypto_at_rest
+import client
 import engine
 import cql
 import server
@@ -11,7 +13,7 @@ import server
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.1.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v0.2.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
@@ -175,10 +177,11 @@ pub fn main() -> i64
         let host: str = cli_flag("--host").unwrap_or("127.0.0.1")
         let port: i64 = parse_i64(cli_flag("--port").unwrap_or("7433"))
         let max_reqs: i64 = parse_i64(cli_flag("--max-reqs").unwrap_or("0"))
+        let auth_token: str = cli_flag("--auth-token").unwrap_or("")
         let opened: res[ConduitBroker, str] = conduit_open(dir)
         match opened {
             Ok(b) => {
-                let sr: res[i64, str] = conduit_serve(b, host, port, max_reqs, 5000)
+                let sr: res[i64, str] = conduit_serve(b, host, port, max_reqs, 5000, auth_token)
                 match sr {
                     Ok(_) => return 0,
                     Err(e) => {
@@ -395,4 +398,136 @@ pub fn test_http_dispatch_and_metrics()
     b = met.broker
     assert(str_contains(met.response, "200 OK"))
     assert(str_contains(met.response, "conduit_jobs_ready 1"))
+}
+
+pub fn test_aead_encryption_at_rest_and_context_binding()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_aead_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let k1: secret[bytes[32]] = conduit_derive_key(secret("super-secret-master-key"), "conduit-prod")
+    let k2: secret[bytes[32]] = conduit_derive_key(secret("wrong-master-key"), "conduit-prod")
+
+    let enq: EnqueueOutcome = conduit_enqueue_encrypted(b, "acme", "payments", "{\"card\":\"4242\"}", 0, 3, "pay-1", k1, "conduit-prod")
+    assert(str_len(enq.err) == 0)
+    b = enq.broker
+
+    let lo: LeaseOutcome = conduit_lease_open(b, "acme", "payments", "w1", 30000)
+    b = lo.broker
+    assert(lo.info.found)
+    assert(conduit_is_encrypted_envelope(lo.info.payload))
+    assert(!str_contains(lo.info.payload, "4242"))
+
+    let dec: res[str, str] = conduit_decrypt_payload(lo.info.payload, "acme", "payments", lo.info.job_id, k1)
+    assert(dec.is_ok())
+    assert(str_eq(dec.unwrap_or(""), "{\"card\":\"4242\"}"))
+
+    assert(conduit_decrypt_payload(lo.info.payload, "acme", "payments", lo.info.job_id, k2).is_err())
+    assert(conduit_decrypt_payload(lo.info.payload, "other_org", "payments", lo.info.job_id, k1).is_err())
+    assert(conduit_decrypt_payload(lo.info.payload, "acme", "other_queue", lo.info.job_id, k1).is_err())
+
+    let lease: DeliveryLease = conduit_lease_begin("acme", lo.info)
+    b = conduit_ack(b, lease).unwrap_or(b)
+
+    let root_tag: str = conduit_keyed_root_tag(b, k1)
+    assert(str_len(root_tag) == 64)
+}
+
+pub fn test_incremental_wal_replication_and_tamper_reject()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let ts: str = i64_to_str(clock_now_ns())
+    let dir_leader: str = str_concat("/tmp/conduit_rep_leader_", ts)
+    let dir_follow: str = str_concat("/tmp/conduit_rep_follow_", ts)
+
+    let mut leader: ConduitBroker = conduit_open(dir_leader).unwrap_or(conduit_empty_broker(dir_leader))
+    let e1: EnqueueOutcome = conduit_enqueue(leader, "org", "jobs", "payload_1", 0, 3, "")
+    leader = e1.broker
+    leader = conduit_publish(leader, "org", "events", "evt_1").unwrap_or(leader)
+
+    let chunk1: str = conduit_replicate_from(leader, 0).unwrap_or("")
+    assert(str_len(chunk1) > 0)
+
+    let mut follower: ConduitBroker = conduit_open(dir_follow).unwrap_or(conduit_empty_broker(dir_follow))
+    follower = conduit_apply_replication_chunk(follower, chunk1).unwrap_or(follower)
+    assert(follower.seq == 2)
+    assert(ct_eq(conduit_merkle_current_root(leader), conduit_merkle_current_root(follower)))
+
+    let bad_chunk: str = str_replace(chunk1, "payload_1", "payload_X")
+    assert(conduit_apply_replication_chunk(follower, bad_chunk).is_err())
+
+    let e2: EnqueueOutcome = conduit_enqueue(leader, "org", "jobs", "payload_2", 0, 3, "")
+    leader = e2.broker
+    let e3: EnqueueOutcome = conduit_enqueue(leader, "org", "jobs", "payload_3", 0, 3, "")
+    leader = e3.broker
+    let gap_chunk: str = conduit_replicate_from(leader, 3).unwrap_or("")
+    assert(conduit_apply_replication_chunk(follower, gap_chunk).is_err())
+
+    let delta: str = conduit_replicate_from(leader, 2).unwrap_or("")
+    follower = conduit_apply_replication_chunk(follower, delta).unwrap_or(follower)
+    assert(follower.seq == 4)
+    assert(conduit_verify_on_disk(follower).ok)
+}
+
+pub fn test_http_bearer_auth_and_replicate_routes()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let ts: str = i64_to_str(clock_now_ns())
+    let d1: str = str_concat("/tmp/conduit_http_auth1_", ts)
+    let d2: str = str_concat("/tmp/conduit_http_auth2_", ts)
+    let mut b1: ConduitBroker = conduit_open(d1).unwrap_or(conduit_empty_broker(d1))
+    let mut b2: ConduitBroker = conduit_open(d2).unwrap_or(conduit_empty_broker(d2))
+
+    let h: HttpDispatchResult = conduit_http_dispatch_auth(b1, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", "tok_secret")
+    b1 = h.broker
+    assert(str_contains(h.response, "200 OK"))
+
+    let u: HttpDispatchResult = conduit_http_dispatch_auth(b1, "GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n", "tok_secret")
+    b1 = u.broker
+    assert(str_contains(u.response, "401 Unauthorized"))
+
+    let ok_enq: HttpDispatchResult = conduit_http_dispatch_auth(b1, "POST /queues/q/enqueue HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret\r\n\r\nhello", "tok_secret")
+    b1 = ok_enq.broker
+    assert(str_contains(ok_enq.response, "200 OK"))
+
+    let rep_get: HttpDispatchResult = conduit_http_dispatch_auth(b1, "GET /replicate?since=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret\r\n\r\n", "tok_secret")
+    b1 = rep_get.broker
+    assert(str_contains(rep_get.response, "200 OK"))
+    let chunk: str = http_extract_body(rep_get.response)
+    let rep_post: HttpDispatchResult = conduit_http_dispatch_auth(b2, str_concat("POST /replicate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret\r\n\r\n", chunk), "tok_secret")
+    b2 = rep_post.broker
+    assert(str_contains(rep_post.response, "200 OK"))
+    assert(b2.seq == 1)
+
+    let bad_post: HttpDispatchResult = conduit_http_dispatch_auth(b2, "POST /replicate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_secret\r\n\r\nC|2|1|ENQ|tampered\n", "tok_secret")
+    b2 = bad_post.broker
+    assert(str_contains(bad_post.response, "409 Conflict"))
+}
+
+pub fn test_typed_client_sdk_and_outbox()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_sdk_", i64_to_str(clock_now_ns()))
+    let mut c: ConduitClient = client_open(dir, "hospital_a").unwrap_or(ConduitClient { tenant: "hospital_a", broker: conduit_empty_broker(dir) })
+
+    let o1: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream", "rx_1001", 42, "{\"drug\":\"paracetamol\"}")
+    c = o1.client
+    assert(str_len(o1.err) == 0)
+    assert(!o1.deduplicated)
+    assert(o1.stream_offset == 1)
+
+    let o2: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream", "rx_1001", 42, "{\"drug\":\"paracetamol\"}")
+    c = o2.client
+    assert(o2.deduplicated)
+    assert(str_eq(o1.job_id, o2.job_id))
+
+    let lr: ClientLeaseResult = client_lease(c, "dispatch", "sdk_worker", 30000)
+    c = lr.client
+    assert(lr.info.found)
+    let lease: DeliveryLease = client_begin_lease(c, lr.info)
+    c = client_ack(c, lease).unwrap_or(c)
+
+    let evs: str = client_read_stream(c, "audit_stream", "compliance", 10)
+    assert(str_contains(evs, "paracetamol"))
 }
