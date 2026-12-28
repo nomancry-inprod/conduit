@@ -14,7 +14,7 @@ import cluster
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.7.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v0.8.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
@@ -1178,7 +1178,7 @@ pub fn test_v07_http_tenant_quota_and_429_backpressure()
 
     let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = hr.broker
-    assert(str_contains(hr.response, "\"version\":\"0.7.0\""))
+    assert(str_contains(hr.response, "\"version\":\"0.8.0\""))
 
     let qr: HttpDispatchResult = conduit_http_dispatch(b, "POST /tenant/quota?tenant=shop&max_ready=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = qr.broker
@@ -1252,4 +1252,82 @@ pub fn test_end_to_end_strata_outbox_dag_aead_pipeline()
     let vr: VerifyResult = conduit_verify_on_disk(cli.broker)
     assert(vr.ok)
     assert(vr.checked_frames >= 7)
+}
+
+pub fn test_dlq_alert_rules_and_persistence()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_alert_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    // Configure durable DLQ alert rule -> compact -> reopen
+    b = conduit_set_dlq_alert(b, "fin", "payouts", "ops_alerts").unwrap_or(b)
+    b = conduit_compact(b).unwrap_or(b)
+    b = conduit_open(dir).unwrap_or(b)
+
+    let enq: EnqueueOutcome = conduit_enqueue(b, "fin", "payouts", "bad_tx", 0, 1, "")
+    b = enq.broker
+    let lo: LeaseOutcome = conduit_lease_open(b, "fin", "payouts", "w1", 30000)
+    b = lo.broker
+    assert(lo.info.found)
+    let ls: DeliveryLease = conduit_lease_begin("fin", lo.info)
+    b = conduit_nack(b, ls, "bank_timeout", 10).unwrap_or(b)
+
+    // Alert automatically published to ops_alerts stream
+    assert(b.dlq_alerts_total == 1)
+    let evs: str = conduit_stream_read_json(b, "fin", "ops_alerts", "pager", 10)
+    assert(str_contains(evs, "dlq_alert"))
+    assert(str_contains(evs, "bank_timeout"))
+    assert(str_contains(conduit_dlq_alerts_json(b, "fin"), "\"alert_stream\":\"ops_alerts\""))
+}
+
+pub fn test_stream_consumer_group_lag_inspection()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_lag_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    b = conduit_publish(b, "t1", "orders", "e1").unwrap_or(b)
+    b = conduit_publish(b, "t1", "orders", "e2").unwrap_or(b)
+    b = conduit_publish(b, "t1", "orders", "e3").unwrap_or(b)
+    b = conduit_stream_commit(b, "t1", "orders", "analytics", 1).unwrap_or(b)
+
+    let lag_j: str = conduit_stream_lag_json(b, "t1", "orders", "analytics")
+    assert(str_contains(lag_j, "\"latest_offset\":3"))
+    assert(str_contains(lag_j, "\"committed_offset\":1"))
+    assert(str_contains(lag_j, "\"lag\":2"))
+
+    let lag_cql: CqlExecResult = conduit_exec_cql(b, "t1", "LAG orders GROUP analytics")
+    assert(lag_cql.res.ok)
+    assert(str_contains(lag_cql.res.body_json, "\"lag\":2"))
+}
+
+pub fn test_v08_http_alerts_lag_and_metrics()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_v08http_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = hr.broker
+    assert(str_contains(hr.response, "\"version\":\"0.8.0\""))
+
+    let ar: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/alert?tenant=ops&stream=dlq_feed HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = ar.broker
+    assert(str_contains(ar.response, "200 OK"))
+    assert(str_contains(ar.response, "dlq_feed"))
+
+    let al: HttpDispatchResult = conduit_http_dispatch(b, "GET /alerts?tenant=ops HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = al.broker
+    assert(str_contains(al.response, "200 OK"))
+
+    let p1: HttpDispatchResult = conduit_http_dispatch(b, "POST /streams/events/publish?tenant=ops HTTP/1.1\r\nHost: localhost\r\n\r\nev1")
+    b = p1.broker
+    let lg: HttpDispatchResult = conduit_http_dispatch(b, "GET /streams/events/lag?tenant=ops&group=sub1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = lg.broker
+    assert(str_contains(lg.response, "\"lag\":1"))
+
+    let met: HttpDispatchResult = conduit_http_dispatch(b, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = met.broker
+    assert(str_contains(met.response, "conduit_dlq_alerts_total 0"))
 }

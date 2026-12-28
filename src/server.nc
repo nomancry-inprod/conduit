@@ -156,7 +156,7 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         }
         return HttpDispatchResult {
             broker: b_in,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.7.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.8.0\"}"),
         }
     }
 
@@ -260,6 +260,10 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
     if str_eq(path, "/cmd") && str_eq(method, "POST") {
         let out: CqlExecResult = conduit_exec_cql(b_in, tenant, body)
         return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_eq(path, "/alerts") && str_eq(method, "GET") {
+        return HttpDispatchResult { broker: b_in, response: http_json_resp(200, conduit_dlq_alerts_json(b_in, tenant)) }
     }
 
     if str_eq(path, "/sweep") && str_eq(method, "POST") {
@@ -421,6 +425,15 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
             }
         }
 
+        if str_eq(action, "alert") && str_eq(method, "POST") {
+            let target: str = extract_query_param(raw_path, "stream", body)
+            let ar: res[ConduitBroker, str] = conduit_set_dlq_alert(b_in, tenant, queue, target)
+            match ar {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, conduit_dlq_alerts_json(nb, tenant)) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
         if str_eq(action, "schema") && str_eq(method, "POST") {
             let req: str = extract_query_param(raw_path, "required", body)
             let sr: res[ConduitBroker, str] = conduit_set_schema(b_in, tenant, queue, req)
@@ -490,6 +503,11 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
                 }
                 Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
             }
+        }
+
+        if str_eq(action, "lag") && str_eq(method, "GET") {
+            let group: str = extract_query_param(raw_path, "group", "default")
+            return HttpDispatchResult { broker: b_in, response: http_json_resp(200, conduit_stream_lag_json(b_in, tenant, stream, group)) }
         }
 
         if str_eq(action, "read") && str_eq(method, "GET") {

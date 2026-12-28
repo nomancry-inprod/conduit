@@ -708,6 +708,32 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         return CqlExecResult { broker: b_in, res: cql_err(400, "expected QUOTA SET <max_ready> or QUOTA GET") }
     }
 
+    if str_eq(op, "ALERT") {
+        let sub: str = tok_at(cmd, 1)
+        if str_eq(sub, "SET") {
+            let queue: str = tok_at(cmd, 2)
+            let stream: str = tok_at(cmd, 3)
+            let ar: res[ConduitBroker, str] = conduit_set_dlq_alert(b_in, tenant, queue, stream)
+            match ar {
+                Ok(nb) => return CqlExecResult { broker: nb, res: cql_ok(200, conduit_dlq_alerts_json(nb, tenant)) },
+                Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+            }
+        }
+        if str_eq(sub, "LIST") {
+            return CqlExecResult { broker: b_in, res: cql_ok(200, conduit_dlq_alerts_json(b_in, tenant)) }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected ALERT SET <queue> <stream> or ALERT LIST") }
+    }
+
+    if str_eq(op, "LAG") {
+        let stream: str = tok_at(cmd, 1)
+        let mut group: str = "default"
+        if str_eq(tok_at(cmd, 2), "GROUP") {
+            group = tok_at(cmd, 3)
+        }
+        return CqlExecResult { broker: b_in, res: cql_ok(200, conduit_stream_lag_json(b_in, tenant, stream, group)) }
+    }
+
     if str_eq(op, "CLUSTER") {
         let sub: str = tok_at(cmd, 1)
         if str_eq(sub, "STATUS") {
