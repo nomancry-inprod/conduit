@@ -156,7 +156,7 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         }
         return HttpDispatchResult {
             broker: b_in,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.6.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.7.0\"}"),
         }
     }
 
@@ -267,6 +267,21 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
+    if str_eq(path, "/tenant/quota") {
+        if str_eq(method, "GET") {
+            return HttpDispatchResult { broker: b_in, response: http_json_resp(200, conduit_tenant_quota_json(b_in, tenant)) }
+        }
+        if str_eq(method, "POST") {
+            let max_r: i64 = parse_i64(extract_query_param(raw_path, "max_ready", "0"))
+            let qr: res[ConduitBroker, str] = conduit_set_tenant_quota(b_in, tenant, max_r)
+            match qr {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, conduit_tenant_quota_json(nb, tenant)) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+        return HttpDispatchResult { broker: b_in, response: http_json_resp(405, "{\"ok\":false,\"error\":\"method not allowed\"}") }
+    }
+
     if str_eq(path, "/cron/tick") && str_eq(method, "POST") {
         let out: CqlExecResult = conduit_exec_cql(b_in, tenant, "CRON TICK")
         return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
@@ -290,7 +305,9 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
             let expires_in_ms: i64 = parse_i64(extract_query_param(raw_path, "expires_in_ms", "0"))
             let enq: EnqueueOutcome = conduit_enqueue_full(b_in, tenant, queue, body, priority, delay_ms, retries, idem, deps_csv, expires_in_ms)
             if str_len(enq.err) > 0 {
-                return HttpDispatchResult { broker: enq.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(enq.err)), "}")) }
+                let mut st_code: i64 = 400
+                if str_contains(enq.err, "quota") { st_code = 429 }
+                return HttpDispatchResult { broker: enq.broker, response: http_json_resp(st_code, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(enq.err)), "}")) }
             }
             let mut j: str = "{\"ok\":true,\"job_id\":"
             j = str_concat(j, json_quote(enq.job_id))
@@ -338,7 +355,9 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
             let expires_in_ms: i64 = parse_i64(extract_query_param(raw_path, "expires_in_ms", "0"))
             let bo: BatchEnqueueOutcome = conduit_enqueue_batch(b_in, tenant, queue, body, priority, delay_ms, retries, expires_in_ms)
             if str_len(bo.err) > 0 {
-                return HttpDispatchResult { broker: bo.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(bo.err)), "}")) }
+                let mut st_code: i64 = 400
+                if str_contains(bo.err, "quota") { st_code = 429 }
+                return HttpDispatchResult { broker: bo.broker, response: http_json_resp(st_code, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(bo.err)), "}")) }
             }
             let mut j: str = "{\"ok\":true,\"count\":"
             j = str_concat(j, i64_to_str(bo.count))

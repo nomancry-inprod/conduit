@@ -72,6 +72,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
     let empty_rl: map[str, i64] = map[str, i64]()
     let empty_ws: map[str, i64] = map[str, i64]()
     let empty_wc: map[str, i64] = map[str, i64]()
+    let empty_tq: map[str, i64] = map[str, i64]()
     let empty_idem: map[str, str] = map[str, str]()
     let empty_so: map[str, i64] = map[str, i64]()
     let empty_se: map[str, str] = map[str, str]()
@@ -102,6 +103,8 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         queue_rate_keys_nl: "",
         queue_window_sec: empty_ws,
         queue_window_count: empty_wc,
+        tenant_quotas: empty_tq,
+        tenant_quota_keys_nl: "", 
         idem_index: empty_idem,
         idem_keys_nl: "",
         stream_offsets: empty_so,
@@ -123,6 +126,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         replayed_total: 0,
         expired_total: 0,
         cancelled_total: 0,
+        quota_rejected_total: 0,
         torn_tail: false,
         wal_valid_len: 0,
         next_job_num: 1,
@@ -772,6 +776,15 @@ pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {
         }
     }
 
+    if str_eq(f.op, "TQUOTA") {
+        let t: str = norm_tenant(f.tenant)
+        let lim: i64 = parse_i64(f.meta)
+        let mut tqm: map[str, i64] = b.tenant_quotas
+        tqm.set(t, lim)
+        b.tenant_quotas = tqm
+        b.tenant_quota_keys_nl = nl_add_unique(b.tenant_quota_keys_nl, t)
+    }
+
     b.seq = f.seq
     b.last_leaf = f.leaf_hex
     b.leaves_nl = nl_append(b.leaves_nl, f.leaf_hex)
@@ -906,6 +919,12 @@ pub fn load_snapshot_buf(b_in: ConduitBroker, buf: str) -> res[ConduitBroker, st
             let mut pm: map[str, str] = b.job_progress
             pm.set(key, val)
             b.job_progress = pm
+        }
+        if str_eq(kind, "TQUO") {
+            let mut tqm: map[str, i64] = b.tenant_quotas
+            tqm.set(key, parse_i64(val))
+            b.tenant_quotas = tqm
+            b.tenant_quota_keys_nl = nl_add_unique(b.tenant_quota_keys_nl, key)
         }
         pos = p_nl + 1
     }
@@ -1077,6 +1096,15 @@ pub fn conduit_enqueue_full(
                 return EnqueueOutcome { broker: b_in, job_id: eid, deduplicated: true, err: "" }
             }
             None => {}
+        }
+    }
+    let max_ready: i64 = b_in.tenant_quotas.get(t).unwrap_or(0)
+    if max_ready > 0 {
+        let cur_ready: i64 = conduit_tenant_ready_count(b_in, t)
+        if cur_ready >= max_ready {
+            let mut bq: ConduitBroker = b_in
+            bq.quota_rejected_total = bq.quota_rejected_total + 1
+            return EnqueueOutcome { broker: bq, job_id: "", deduplicated: false, err: "tenant quota exceeded" }
         }
     }
     let jid: str = str_concat("job_", i64_to_str(b_in.next_job_num))
@@ -1476,6 +1504,15 @@ pub fn conduit_enqueue_batch(
     if valid_count == 0 {
         return BatchEnqueueOutcome { broker: b_in, count: 0, job_ids_json: "[]", err: "empty batch" }
     }
+    let max_ready: i64 = b_in.tenant_quotas.get(t).unwrap_or(0)
+    if max_ready > 0 {
+        let cur_ready: i64 = conduit_tenant_ready_count(b_in, t)
+        if cur_ready + valid_count > max_ready {
+            let mut bq: ConduitBroker = b_in
+            bq.quota_rejected_total = bq.quota_rejected_total + 1
+            return BatchEnqueueOutcome { broker: bq, count: 0, job_ids_json: "[]", err: "tenant quota exceeded for batch" }
+        }
+    }
 
     // Pass 2: durably enqueue every validated payload
     let mut b: ConduitBroker = b_in
@@ -1500,6 +1537,54 @@ pub fn conduit_enqueue_batch(
         if nl < 0 { p2 = total } else { p2 = nl + 1 }
     }
     return BatchEnqueueOutcome { broker: b, count: count, job_ids_json: str_concat(ids, "]"), err: "" }
+}
+
+pub fn conduit_tenant_ready_count(b: ConduitBroker, tenant: str) -> i64 {
+    let t: str = norm_tenant(tenant)
+    let prefix: str = str_concat(t, "::")
+    let n: i64 = nl_count(b.job_ids_nl)
+    let mut ready: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let jkey: str = nl_at(b.job_ids_nl, i)
+        if str_starts_with(jkey, prefix) {
+            let rec_opt: opt[str] = b.jobs.get(jkey)
+            match rec_opt {
+                Some(rec) => {
+                    if str_eq(job_field_state(rec), "ready") {
+                        ready = ready + 1
+                    }
+                }
+                None => {}
+            }
+        }
+        i = i + 1
+    }
+    return ready
+}
+
+pub fn conduit_set_tenant_quota(b_in: ConduitBroker, tenant: str, max_ready: i64) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if max_ready < 0 {
+        return Err("max_ready must be >= 0")
+    }
+    let t: str = norm_tenant(tenant)
+    return append_op(b_in, "TQUOTA", t, "", "", "", i64_to_str(max_ready))
+}
+
+pub fn conduit_tenant_quota_json(b: ConduitBroker, tenant: str) -> str {
+    let t: str = norm_tenant(tenant)
+    let max_ready: i64 = b.tenant_quotas.get(t).unwrap_or(0)
+    let cur_ready: i64 = conduit_tenant_ready_count(b, t)
+    let mut j: str = "{\"ok\":true,\"tenant\":"
+    j = str_concat(j, json_quote(t))
+    j = str_concat(j, ",\"max_ready\":")
+    j = str_concat(j, i64_to_str(max_ready))
+    j = str_concat(j, ",\"ready_jobs\":")
+    j = str_concat(j, i64_to_str(cur_ready))
+    j = str_concat(j, "}")
+    return j
 }
 
 pub fn conduit_cancel_job(
@@ -2263,6 +2348,15 @@ pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
         sri = sri + 1
     }
 
+    let tqn: i64 = nl_count(b.tenant_quota_keys_nl)
+    let mut tqi: i64 = 0
+    while tqi < tqn {
+        let tkey: str = nl_at(b.tenant_quota_keys_nl, tqi)
+        let qlim: i64 = b.tenant_quotas.get(tkey).unwrap_or(0)
+        snap = str_concat(snap, snap_encode_entry("TQUO", tkey, i64_to_str(qlim)))
+        tqi = tqi + 1
+    }
+
     let ws: res[i64, str] = fs_write_atomic(b.snap_path, snap)
     match ws {
         Err(e) => return Err(str_concat("snapshot write failed: ", e)),
@@ -2322,6 +2416,8 @@ pub fn conduit_prometheus_metrics(b: ConduitBroker) -> str {
     m = str_concat(m, i64_to_str(b.expired_total))
     m = str_concat(m, "\n# HELP conduit_jobs_cancelled_total Total jobs cancelled or purged\n# TYPE conduit_jobs_cancelled_total counter\nconduit_jobs_cancelled_total ")
     m = str_concat(m, i64_to_str(b.cancelled_total))
+    m = str_concat(m, "\n# HELP conduit_quota_rejected_total Total enqueues rejected by tenant quota backpressure\n# TYPE conduit_quota_rejected_total counter\nconduit_quota_rejected_total ")
+    m = str_concat(m, i64_to_str(b.quota_rejected_total))
     m = str_concat(m, "\n")
     return m
 }

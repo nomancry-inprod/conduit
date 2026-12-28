@@ -119,6 +119,10 @@ pub struct ConduitBroker {
     queue_window_sec: map[str, i64],
     queue_window_count: map[str, i64],
 
+    // Per-tenant max-ready job quotas (0 = unlimited)
+    tenant_quotas: map[str, i64],
+    tenant_quota_keys_nl: str,
+
     // Idempotency keys: tenant::queue::idem_key -> job_id
     idem_index: map[str, str],
     idem_keys_nl: str,
@@ -149,6 +153,7 @@ pub struct ConduitBroker {
     replayed_total: i64,
     expired_total: i64,
     cancelled_total: i64,
+    quota_rejected_total: i64,
 
     // Crash recovery state
     torn_tail: bool,

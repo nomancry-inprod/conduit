@@ -345,3 +345,18 @@ pub fn client_report_progress(
 pub fn client_job_inspect(c: ConduitClient, queue: str, job_id: str) -> str {
     return conduit_job_inspect_json(c.broker, c.tenant, queue, job_id)
 }
+
+pub fn client_set_tenant_quota(c: ConduitClient, max_ready: i64) -> res[ConduitClient, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let qr: res[ConduitBroker, str] = conduit_set_tenant_quota(c.broker, c.tenant, max_ready)
+    match qr {
+        Ok(nb) => return Ok(ConduitClient { tenant: c.tenant, broker: nb }),
+        Err(e) => return Err(e),
+    }
+    return Err("unreachable")
+}
+
+pub fn client_get_tenant_quota(c: ConduitClient) -> str {
+    return conduit_tenant_quota_json(c.broker, c.tenant)
+}
