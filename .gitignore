@@ -1,0 +1,6 @@
+conduit
+conduit_data/
+.nc-cache/
+*.o
+*.c.tmp
+/tmp/

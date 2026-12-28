@@ -1,0 +1,398 @@
+mod main
+
+import types
+import merkle
+import log_codec
+import engine
+import cql
+import server
+
+// Conduit — Zero-Panic, Capability-Bounded, Linear-Lease Durable Message Broker,
+// Job Queue & Cron Scheduler in Pure NC (.nc).
+
+pub fn print_usage() uses [IO] {
+    print("Conduit v0.1.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Commands:")
+    print("  init    --dir <path>                       Initialize a Conduit data directory")
+    print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
+    print("  stats   --dir <path>                       Show live queue, stream & Merkle stats")
+    print("  verify  --dir <path>                       Cryptographically verify WAL on disk")
+    print("  compact --dir <path>                       Compact WAL into an atomic snapshot")
+    print("  metrics --dir <path>                       Print Prometheus exposition metrics")
+    print("  bench   --dir <path> [--n 300]             Run durable enqueue + lease + ack benchmark")
+    print("  serve   --dir <path> [--port 7433]         Start live HTTP/1.1 JSON + /metrics server")
+}
+
+pub fn run_bench(dir: str, count: i64) -> i64
+    uses [IO, FS.Read, FS.Write, Clock]
+{
+    let opened: res[ConduitBroker, str] = conduit_open(dir)
+    match opened {
+        Err(e) => {
+            print(str_concat("bench error: ", e))
+            return 1
+        }
+        Ok(b_in) => {
+            let mut b: ConduitBroker = b_in
+            let t0: i64 = clock_now_ms()
+            let mut i: i64 = 0
+            while i < count {
+                let pay: str = str_concat("{\"job\":", str_concat(i64_to_str(i), ",\"broker\":\"conduit\"}"))
+                let enq: EnqueueOutcome = conduit_enqueue(b, "bench", "tasks", pay, 0, 3, "")
+                if str_len(enq.err) > 0 {
+                    print(str_concat("enqueue failed: ", enq.err))
+                    return 1
+                }
+                b = enq.broker
+                i = i + 1
+            }
+            let t1: i64 = clock_now_ms()
+            let mut acked: i64 = 0
+            let mut j: i64 = 0
+            while j < count {
+                let lo: LeaseOutcome = conduit_lease_open(b, "bench", "tasks", "bench_w1", 30000)
+                b = lo.broker
+                if lo.info.found {
+                    let lease: DeliveryLease = conduit_lease_begin("bench", lo.info)
+                    let ar: res[ConduitBroker, str] = conduit_ack(b, lease)
+                    match ar {
+                        Ok(nb) => {
+                            b = nb
+                            acked = acked + 1
+                        }
+                        Err(e) => {
+                            print(str_concat("ack failed: ", e))
+                            return 1
+                        }
+                    }
+                }
+                j = j + 1
+            }
+            let t2: i64 = clock_now_ms()
+            let vr: VerifyResult = conduit_verify_on_disk(b)
+            let mut out: str = "{\"ok\":"
+            out = str_concat(out, json_encode_bool(vr.ok))
+            out = str_concat(out, ",\"jobs\":")
+            out = str_concat(out, i64_to_str(count))
+            out = str_concat(out, ",\"acked\":")
+            out = str_concat(out, i64_to_str(acked))
+            out = str_concat(out, ",\"enqueue_ms\":")
+            out = str_concat(out, i64_to_str(t1 - t0))
+            out = str_concat(out, ",\"lease_ack_ms\":")
+            out = str_concat(out, i64_to_str(t2 - t1))
+            out = str_concat(out, ",\"merkle_root\":")
+            out = str_concat(out, json_quote(vr.merkle_root))
+            out = str_concat(out, "}")
+            print(out)
+            return 0
+        }
+    }
+    return 0
+}
+
+pub fn main() -> i64
+    uses [IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]
+{
+    if args_len() < 2 {
+        print_usage()
+        return 0
+    }
+    let cmd: str = args_get(1).unwrap_or("")
+    let dir: str = cli_flag("--dir").unwrap_or("./conduit_data")
+    let tenant: str = cli_flag("--tenant").unwrap_or("default")
+
+    if str_eq(cmd, "init") {
+        let opened: res[ConduitBroker, str] = conduit_open(dir)
+        match opened {
+            Ok(b) => {
+                let st: BrokerStats = conduit_stats(b)
+                print(str_concat(str_concat("{\"ok\":true,\"dir\":", json_quote(dir)), str_concat(",\"seq\":", str_concat(i64_to_str(st.seq), "}"))))
+                return 0
+            }
+            Err(e) => {
+                print(str_concat("error: ", e))
+                return 1
+            }
+        }
+    }
+
+    if str_eq(cmd, "exec") {
+        let q: str = cli_flag("--q").unwrap_or("")
+        let opened: res[ConduitBroker, str] = conduit_open(dir)
+        match opened {
+            Ok(b) => {
+                let out: CqlExecResult = conduit_exec_cql(b, tenant, q)
+                print(out.res.body_json)
+                if out.res.ok { return 0 }
+                return 1
+            }
+            Err(e) => {
+                print(str_concat("error: ", e))
+                return 1
+            }
+        }
+    }
+
+    if str_eq(cmd, "stats") || str_eq(cmd, "verify") || str_eq(cmd, "compact") {
+        let mut q: str = "STATS"
+        if str_eq(cmd, "verify") { q = "VERIFY" }
+        if str_eq(cmd, "compact") { q = "COMPACT" }
+        let opened: res[ConduitBroker, str] = conduit_open(dir)
+        match opened {
+            Ok(b) => {
+                let out: CqlExecResult = conduit_exec_cql(b, tenant, q)
+                print(out.res.body_json)
+                if out.res.ok { return 0 }
+                return 1
+            }
+            Err(e) => {
+                print(str_concat("error: ", e))
+                return 1
+            }
+        }
+    }
+
+    if str_eq(cmd, "metrics") {
+        let opened: res[ConduitBroker, str] = conduit_open(dir)
+        match opened {
+            Ok(b) => {
+                print(conduit_prometheus_metrics(b))
+                return 0
+            }
+            Err(e) => {
+                print(str_concat("error: ", e))
+                return 1
+            }
+        }
+    }
+
+    if str_eq(cmd, "bench") {
+        let n: i64 = parse_i64(cli_flag("--n").unwrap_or("200"))
+        return run_bench(dir, n)
+    }
+
+    if str_eq(cmd, "serve") {
+        let host: str = cli_flag("--host").unwrap_or("127.0.0.1")
+        let port: i64 = parse_i64(cli_flag("--port").unwrap_or("7433"))
+        let max_reqs: i64 = parse_i64(cli_flag("--max-reqs").unwrap_or("0"))
+        let opened: res[ConduitBroker, str] = conduit_open(dir)
+        match opened {
+            Ok(b) => {
+                let sr: res[i64, str] = conduit_serve(b, host, port, max_reqs, 5000)
+                match sr {
+                    Ok(_) => return 0,
+                    Err(e) => {
+                        print(str_concat("server error: ", e))
+                        return 1
+                    }
+                }
+            }
+            Err(e) => {
+                print(str_concat("error: ", e))
+                return 1
+            }
+        }
+    }
+
+    print_usage()
+    return 0
+}
+
+// ============================================================================
+// Comprehensive Verification Test Suite (`nc test`)
+// ============================================================================
+
+pub fn test_merkle_tree_and_proof() {
+    let l0: str = conduit_merkle_leaf("evt_a")
+    let l1: str = conduit_merkle_leaf("evt_b")
+    let l2: str = conduit_merkle_leaf("evt_c")
+    let leaves: str = nl_append(nl_append(l0, l1), l2)
+    let root: str = conduit_merkle_root(leaves)
+    assert(str_len(root) == 64)
+
+    let p0: str = conduit_merkle_proof(leaves, 0)
+    let p2: str = conduit_merkle_proof(leaves, 2)
+    assert(conduit_merkle_verify(root, l0, p0))
+    assert(conduit_merkle_verify(root, l2, p2))
+    assert(!conduit_merkle_verify(root, conduit_merkle_leaf("tampered"), p0))
+}
+
+pub fn test_log_codec_roundtrip_and_tamper() {
+    let raw: str = log_encode_frame(1, 1700000000, "ENQ", "acme", "emails", "job_1", "hello|world\nline2", "0|3|k1", conduit_zero_hash())
+    let dec: LogDecodeResult = log_decode_frame(raw, 0)
+    assert(dec.ok)
+    assert(dec.frame.seq == 1)
+    assert(str_eq(dec.frame.tenant, "acme"))
+    assert(str_eq(dec.frame.queue, "emails"))
+    assert(str_eq(dec.frame.payload, "hello|world\nline2"))
+
+    let tampered: str = str_replace(raw, "line2", "line3")
+    let dec_bad: LogDecodeResult = log_decode_frame(tampered, 0)
+    assert(!dec_bad.ok)
+}
+
+pub fn test_linear_delivery_lease_ack_nack_dlq_replay()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_lease_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let e1: EnqueueOutcome = conduit_enqueue(b, "org1", "orders", "{\"order\":1}", 0, 2, "")
+    assert(str_len(e1.err) == 0)
+    b = e1.broker
+    let e2: EnqueueOutcome = conduit_enqueue(b, "org1", "orders", "{\"order\":2}", 0, 1, "")
+    assert(str_len(e2.err) == 0)
+    b = e2.broker
+
+    let l1: LeaseOutcome = conduit_lease_open(b, "org1", "orders", "w1", 30000)
+    b = l1.broker
+    assert(l1.info.found)
+    assert(str_eq(l1.info.job_id, e1.job_id))
+    let lease1: DeliveryLease = conduit_lease_begin("org1", l1.info)
+    b = conduit_ack(b, lease1).unwrap_or(b)
+
+    let l2: LeaseOutcome = conduit_lease_open(b, "org1", "orders", "w1", 30000)
+    b = l2.broker
+    assert(l2.info.found)
+    assert(str_eq(l2.info.job_id, e2.job_id))
+    let lease2: DeliveryLease = conduit_lease_begin("org1", l2.info)
+    b = conduit_nack(b, lease2, "downstream_timeout", 50).unwrap_or(b)
+
+    let dlq_json: str = conduit_dlq_list_json(b, "org1", "orders")
+    assert(str_contains(dlq_json, e2.job_id))
+    assert(str_contains(dlq_json, "downstream_timeout"))
+
+    b = conduit_dlq_replay(b, "org1", "orders", e2.job_id).unwrap_or(b)
+    let l3: LeaseOutcome = conduit_lease_open(b, "org1", "orders", "w2", 30000)
+    b = l3.broker
+    assert(l3.info.found)
+    assert(str_eq(l3.info.job_id, e2.job_id))
+    let lease3: DeliveryLease = conduit_lease_begin("org1", l3.info)
+    b = conduit_ack(b, lease3).unwrap_or(b)
+
+    let st: BrokerStats = conduit_stats(b)
+    assert(st.done_jobs == 2)
+    assert(st.dlq_jobs == 0)
+}
+
+pub fn test_idempotency_and_delayed_visibility()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_idem_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let a1: EnqueueOutcome = conduit_enqueue(b, "t1", "billing", "{\"amt\":50}", 0, 3, "inv-999")
+    b = a1.broker
+    assert(!a1.deduplicated)
+
+    let a2: EnqueueOutcome = conduit_enqueue(b, "t1", "billing", "{\"amt\":50}", 0, 3, "inv-999")
+    b = a2.broker
+    assert(a2.deduplicated)
+    assert(str_eq(a1.job_id, a2.job_id))
+
+    let d1: EnqueueOutcome = conduit_enqueue(b, "t1", "delayed_q", "future_job", 3600000, 3, "")
+    b = d1.broker
+    let lo: LeaseOutcome = conduit_lease_open(b, "t1", "delayed_q", "w1", 30000)
+    b = lo.broker
+    assert(!lo.info.found)
+}
+
+pub fn test_pubsub_streams_and_consumer_groups()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_stream_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    b = conduit_publish(b, "acme", "events", "{\"type\":\"signup\",\"u\":\"alice\"}").unwrap_or(b)
+    b = conduit_publish(b, "acme", "events", "{\"type\":\"purchase\",\"u\":\"alice\"}").unwrap_or(b)
+
+    let ga1: str = conduit_stream_read_json(b, "acme", "events", "analytics", 10)
+    assert(str_contains(ga1, "signup"))
+    assert(str_contains(ga1, "purchase"))
+    b = conduit_stream_commit(b, "acme", "events", "analytics", 1).unwrap_or(b)
+
+    let ga2: str = conduit_stream_read_json(b, "acme", "events", "analytics", 10)
+    assert(!str_contains(ga2, "signup"))
+    assert(str_contains(ga2, "purchase"))
+
+    let gb1: str = conduit_stream_read_json(b, "acme", "events", "audit", 10)
+    assert(str_contains(gb1, "signup"))
+    assert(str_contains(gb1, "purchase"))
+}
+
+pub fn test_persistent_cron_scheduler()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_cron_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    b = conduit_cron_add(b, "ops", "nightly_cleanup", "maintenance", 60000, "{\"task\":\"vacuum\"}").unwrap_or(b)
+    let t1: CronTickOutcome = conduit_cron_tick(b, "ops")
+    b = t1.broker
+    assert(t1.fired == 1)
+
+    let t2: CronTickOutcome = conduit_cron_tick(b, "ops")
+    b = t2.broker
+    assert(t2.fired == 0)
+
+    let lo: LeaseOutcome = conduit_lease_open(b, "ops", "maintenance", "cron_w1", 30000)
+    b = lo.broker
+    assert(lo.info.found)
+    assert(str_contains(lo.info.payload, "vacuum"))
+    let lease: DeliveryLease = conduit_lease_begin("ops", lo.info)
+    b = conduit_ack(b, lease).unwrap_or(b)
+}
+
+pub fn test_torn_tail_recovery_verify_and_compaction()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_wal_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    let e1: EnqueueOutcome = conduit_enqueue(b, "default", "q1", "p1", 0, 3, "")
+    b = e1.broker
+    b = conduit_publish(b, "default", "s1", "ev1").unwrap_or(b)
+
+    let _ap: res[i64, str] = fs_append(b.wal_path, "C|99|1234|ENQ|7|defau")
+
+    let mut b2: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    assert(b2.torn_tail)
+    assert(b2.seq == 2)
+
+    let e2: EnqueueOutcome = conduit_enqueue(b2, "default", "q1", "p2", 0, 3, "")
+    b2 = e2.broker
+    assert(!b2.torn_tail)
+    assert(conduit_verify_on_disk(b2).ok)
+
+    b2 = conduit_compact(b2).unwrap_or(b2)
+    let b3: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    let st3: BrokerStats = conduit_stats(b3)
+    assert(st3.ready_jobs == 2)
+    assert(st3.stream_events == 1)
+    assert(conduit_verify_on_disk(b3).ok)
+}
+
+pub fn test_http_dispatch_and_metrics()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_http_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let h: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = h.broker
+    assert(str_contains(h.response, "200 OK"))
+    assert(str_contains(h.response, "\"engine\":\"conduit\""))
+
+    let trav: HttpDispatchResult = conduit_http_dispatch(b, "GET /queues/../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = trav.broker
+    assert(str_contains(trav.response, "400 Bad Request"))
+
+    let enq: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/enqueue?idem=k1 HTTP/1.1\r\nHost: localhost\r\n\r\n{\"x\":42}")
+    b = enq.broker
+    assert(str_contains(enq.response, "200 OK"))
+    assert(str_contains(enq.response, "\"job_id\":\"job_1\""))
+
+    let met: HttpDispatchResult = conduit_http_dispatch(b, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = met.broker
+    assert(str_contains(met.response, "200 OK"))
+    assert(str_contains(met.response, "conduit_jobs_ready 1"))
+}

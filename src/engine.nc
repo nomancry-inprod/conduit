@@ -1,0 +1,1330 @@
+mod engine
+
+import types
+import merkle
+import log_codec
+
+// Conduit Core Broker Engine:
+//   - Crash-safe append-only WAL (wal.conduit) + BLAKE2b-256 Merkle chain
+//   - Atomic snapshot compaction (snapshot.conduit via fs_write_atomic)
+//   - Work Queues: delayed jobs, idempotency keys, visibility lease reclaim,
+//     exponential backoff retries, Dead-Letter Queue (DLQ) & replay
+//   - Compile-time linear delivery guarantees via `linear struct DeliveryLease`
+//   - Pub/Sub Streams with independent multi-consumer-group offsets
+//   - Persistent Cron scheduler (`CRON ADD` / `CRON TICK`)
+//   - Multi-tenant namespace isolation & Prometheus /metrics exposition
+//
+// Scoped strictly to FS.Read, FS.Write, Clock — ZERO network capabilities.
+
+pub fn norm_tenant(tenant: str) -> str {
+    let t: str = str_trim(tenant)
+    if str_len(t) == 0 {
+        return "default"
+    }
+    return t
+}
+
+pub fn scoped_job_key(tenant: str, queue: str, job_id: str) -> str {
+    let t: str = norm_tenant(tenant)
+    return str_concat(str_concat(t, "::"), str_concat(str_concat(queue, "::"), job_id))
+}
+
+pub fn scoped_idem_key(tenant: str, queue: str, idem_key: str) -> str {
+    let t: str = norm_tenant(tenant)
+    return str_concat(str_concat(t, "::"), str_concat(str_concat(queue, "::"), idem_key))
+}
+
+pub fn scoped_stream_key(tenant: str, stream: str) -> str {
+    let t: str = norm_tenant(tenant)
+    return str_concat(str_concat(t, "::"), stream)
+}
+
+pub fn scoped_stream_event_key(tenant: str, stream: str, offset: i64) -> str {
+    return str_concat(str_concat(scoped_stream_key(tenant, stream), "::"), i64_to_str(offset))
+}
+
+pub fn scoped_group_key(tenant: str, stream: str, group: str) -> str {
+    return str_concat(str_concat(scoped_stream_key(tenant, stream), "::"), group)
+}
+
+pub fn scoped_cron_key(tenant: str, name: str) -> str {
+    let t: str = norm_tenant(tenant)
+    return str_concat(str_concat(t, "::"), name)
+}
+
+pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
+    let empty_jobs: map[str, str] = map[str, str]()
+    let empty_idem: map[str, str] = map[str, str]()
+    let empty_so: map[str, i64] = map[str, i64]()
+    let empty_se: map[str, str] = map[str, str]()
+    let empty_go: map[str, i64] = map[str, i64]()
+    let empty_cron: map[str, str] = map[str, str]()
+    return ConduitBroker {
+        dir: dir,
+        wal_path: str_concat(dir, "/wal.conduit"),
+        snap_path: str_concat(dir, "/snapshot.conduit"),
+        base_seq: 0,
+        base_root: conduit_zero_hash(),
+        seq: 0,
+        last_leaf: conduit_zero_hash(),
+        leaves_nl: "",
+        jobs: empty_jobs,
+        job_ids_nl: "",
+        idem_index: empty_idem,
+        idem_keys_nl: "",
+        stream_offsets: empty_so,
+        stream_names_nl: "",
+        stream_events: empty_se,
+        group_offsets: empty_go,
+        group_keys_nl: "",
+        cron_jobs: empty_cron,
+        cron_names_nl: "",
+        enqueued_total: 0,
+        acked_total: 0,
+        nacked_total: 0,
+        dlq_total: 0,
+        published_total: 0,
+        cron_fired_total: 0,
+        torn_tail: false,
+        wal_valid_len: 0,
+        next_job_num: 1,
+    }
+}
+
+pub fn pack_job(
+    state: str,
+    attempt: i64,
+    max_retries: i64,
+    available_at_ms: i64,
+    lease_until_ms: i64,
+    worker: str,
+    reason: str,
+    payload: str
+) -> str {
+    let mut s: str = state
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(attempt))
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(max_retries))
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(available_at_ms))
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(lease_until_ms))
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(str_len(worker)))
+    s = str_concat(s, "|")
+    s = str_concat(s, worker)
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(str_len(reason)))
+    s = str_concat(s, "|")
+    s = str_concat(s, reason)
+    s = str_concat(s, "|")
+    s = str_concat(s, payload)
+    return s
+}
+
+pub fn job_field_state(rec: str) -> str { return field_at(rec, "|", 0) }
+pub fn job_field_attempt(rec: str) -> i64 { return parse_i64(field_at(rec, "|", 1)) }
+pub fn job_field_max_retries(rec: str) -> i64 { return parse_i64(field_at(rec, "|", 2)) }
+pub fn job_field_available_at(rec: str) -> i64 { return parse_i64(field_at(rec, "|", 3)) }
+pub fn job_field_lease_until(rec: str) -> i64 { return parse_i64(field_at(rec, "|", 4)) }
+
+pub fn job_tail_after_n_pipes(rec: str, count: i64) -> i64 {
+    let mut i: i64 = 0
+    let mut pos: i64 = 0
+    while i < count {
+        let p: i64 = find_char(rec, "|", pos)
+        if p < 0 { return -1 }
+        pos = p + 1
+        i = i + 1
+    }
+    return pos
+}
+
+pub fn job_field_worker(rec: str) -> str {
+    let pos: i64 = job_tail_after_n_pipes(rec, 5)
+    if pos < 0 { return "" }
+    let p_wlen: i64 = find_char(rec, "|", pos)
+    if p_wlen < 0 { return "" }
+    let wlen: i64 = parse_i64(str_slice(rec, pos, p_wlen))
+    return str_slice(rec, p_wlen + 1, p_wlen + 1 + wlen)
+}
+
+pub fn job_field_reason(rec: str) -> str {
+    let pos: i64 = job_tail_after_n_pipes(rec, 5)
+    if pos < 0 { return "" }
+    let p_wlen: i64 = find_char(rec, "|", pos)
+    if p_wlen < 0 { return "" }
+    let wlen: i64 = parse_i64(str_slice(rec, pos, p_wlen))
+    let r_pos: i64 = p_wlen + 1 + wlen + 1
+    let p_rlen: i64 = find_char(rec, "|", r_pos)
+    if p_rlen < 0 { return "" }
+    let rlen: i64 = parse_i64(str_slice(rec, r_pos, p_rlen))
+    return str_slice(rec, p_rlen + 1, p_rlen + 1 + rlen)
+}
+
+pub fn job_field_payload(rec: str) -> str {
+    let pos: i64 = job_tail_after_n_pipes(rec, 5)
+    if pos < 0 { return "" }
+    let p_wlen: i64 = find_char(rec, "|", pos)
+    if p_wlen < 0 { return "" }
+    let wlen: i64 = parse_i64(str_slice(rec, pos, p_wlen))
+    let r_pos: i64 = p_wlen + 1 + wlen + 1
+    let p_rlen: i64 = find_char(rec, "|", r_pos)
+    if p_rlen < 0 { return "" }
+    let rlen: i64 = parse_i64(str_slice(rec, r_pos, p_rlen))
+    let p_start: i64 = p_rlen + 1 + rlen + 1
+    if p_start >= str_len(rec) { return "" }
+    return str_slice(rec, p_start, str_len(rec))
+}
+
+pub fn pack_cron(queue: str, interval_ms: i64, next_run_ms: i64, payload: str) -> str {
+    let mut s: str = i64_to_str(str_len(queue))
+    s = str_concat(s, "|")
+    s = str_concat(s, queue)
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(interval_ms))
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(next_run_ms))
+    s = str_concat(s, "|")
+    s = str_concat(s, payload)
+    return s
+}
+
+pub fn cron_field_queue(rec: str) -> str {
+    let p: i64 = find_char(rec, "|", 0)
+    if p < 0 { return "" }
+    let qlen: i64 = parse_i64(str_slice(rec, 0, p))
+    return str_slice(rec, p + 1, p + 1 + qlen)
+}
+
+pub fn cron_field_interval(rec: str) -> i64 {
+    let p: i64 = find_char(rec, "|", 0)
+    if p < 0 { return 0 }
+    let qlen: i64 = parse_i64(str_slice(rec, 0, p))
+    let rest_start: i64 = p + 1 + qlen + 1
+    let p2: i64 = find_char(rec, "|", rest_start)
+    if p2 < 0 { return 0 }
+    return parse_i64(str_slice(rec, rest_start, p2))
+}
+
+pub fn cron_field_next_run(rec: str) -> i64 {
+    let p: i64 = find_char(rec, "|", 0)
+    if p < 0 { return 0 }
+    let qlen: i64 = parse_i64(str_slice(rec, 0, p))
+    let rest_start: i64 = p + 1 + qlen + 1
+    let p2: i64 = find_char(rec, "|", rest_start)
+    if p2 < 0 { return 0 }
+    let p3: i64 = find_char(rec, "|", p2 + 1)
+    if p3 < 0 { return 0 }
+    return parse_i64(str_slice(rec, p2 + 1, p3))
+}
+
+pub fn cron_field_payload(rec: str) -> str {
+    let p: i64 = find_char(rec, "|", 0)
+    if p < 0 { return "" }
+    let qlen: i64 = parse_i64(str_slice(rec, 0, p))
+    let rest_start: i64 = p + 1 + qlen + 1
+    let p2: i64 = find_char(rec, "|", rest_start)
+    if p2 < 0 { return "" }
+    let p3: i64 = find_char(rec, "|", p2 + 1)
+    if p3 < 0 { return "" }
+    return str_slice(rec, p3 + 1, str_len(rec))
+}
+
+pub fn compute_backoff_ms(base_ms: i64, attempt: i64) -> i64 {
+    let mut b: i64 = base_ms
+    if b <= 0 {
+        b = 100
+    }
+    let mut exp: i64 = attempt - 1
+    if exp < 0 { exp = 0 }
+    if exp > 12 { exp = 12 }
+    let mut factor: i64 = 1
+    let mut i: i64 = 0
+    while i < exp {
+        factor = factor * 2
+        i = i + 1
+    }
+    let delay: i64 = b * factor
+    if delay > 3600000 {
+        return 3600000
+    }
+    return delay
+}
+
+pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {
+    let mut b: ConduitBroker = b_in
+
+    if str_eq(f.op, "ENQ") {
+        let avail: i64 = parse_i64(field_at(f.meta, "|", 0))
+        let max_r: i64 = parse_i64(field_at(f.meta, "|", 1))
+        let idem: str = field_at(f.meta, "|", 2)
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let rec: str = pack_job("ready", 0, max_r, avail, 0, "", "", f.payload)
+        let mut jm: map[str, str] = b.jobs
+        jm.set(jkey, rec)
+        b.jobs = jm
+        b.job_ids_nl = nl_add_unique(b.job_ids_nl, jkey)
+        if str_len(idem) > 0 {
+            let ikey: str = scoped_idem_key(f.tenant, f.queue, idem)
+            let mut im: map[str, str] = b.idem_index
+            im.set(ikey, f.item_id)
+            b.idem_index = im
+            b.idem_keys_nl = nl_add_unique(b.idem_keys_nl, ikey)
+        }
+        b.enqueued_total = b.enqueued_total + 1
+        b.next_job_num = b.next_job_num + 1
+    }
+
+    if str_eq(f.op, "LEASE") {
+        let worker: str = field_at(f.meta, "|", 0)
+        let lease_until: i64 = parse_i64(field_at(f.meta, "|", 1))
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let prev_opt: opt[str] = b.jobs.get(jkey)
+        match prev_opt {
+            Some(prev) => {
+                let att: i64 = job_field_attempt(prev) + 1
+                let max_r: i64 = job_field_max_retries(prev)
+                let avail: i64 = job_field_available_at(prev)
+                let pay: str = job_field_payload(prev)
+                let rec: str = pack_job("leased", att, max_r, avail, lease_until, worker, "", pay)
+                let mut jm: map[str, str] = b.jobs
+                jm.set(jkey, rec)
+                b.jobs = jm
+            }
+            None => {}
+        }
+    }
+
+    if str_eq(f.op, "ACK") {
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let prev_opt: opt[str] = b.jobs.get(jkey)
+        match prev_opt {
+            Some(prev) => {
+                let att: i64 = job_field_attempt(prev)
+                let max_r: i64 = job_field_max_retries(prev)
+                let avail: i64 = job_field_available_at(prev)
+                let worker: str = job_field_worker(prev)
+                let pay: str = job_field_payload(prev)
+                let rec: str = pack_job("done", att, max_r, avail, 0, worker, "", pay)
+                let mut jm: map[str, str] = b.jobs
+                jm.set(jkey, rec)
+                b.jobs = jm
+                b.acked_total = b.acked_total + 1
+            }
+            None => {}
+        }
+    }
+
+    if str_eq(f.op, "NACK") {
+        let next_state: str = field_at(f.meta, "|", 0)
+        let next_avail: i64 = parse_i64(field_at(f.meta, "|", 1))
+        let reason: str = field_at(f.meta, "|", 2)
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let prev_opt: opt[str] = b.jobs.get(jkey)
+        match prev_opt {
+            Some(prev) => {
+                let att: i64 = job_field_attempt(prev)
+                let max_r: i64 = job_field_max_retries(prev)
+                let pay: str = job_field_payload(prev)
+                let rec: str = pack_job(next_state, att, max_r, next_avail, 0, "", reason, pay)
+                let mut jm: map[str, str] = b.jobs
+                jm.set(jkey, rec)
+                b.jobs = jm
+                b.nacked_total = b.nacked_total + 1
+                if str_eq(next_state, "dlq") {
+                    b.dlq_total = b.dlq_total + 1
+                }
+            }
+            None => {}
+        }
+    }
+
+    if str_eq(f.op, "DLQ") {
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let prev_opt: opt[str] = b.jobs.get(jkey)
+        match prev_opt {
+            Some(prev) => {
+                let att: i64 = job_field_attempt(prev)
+                let max_r: i64 = job_field_max_retries(prev)
+                let avail: i64 = job_field_available_at(prev)
+                let pay: str = job_field_payload(prev)
+                let rec: str = pack_job("dlq", att, max_r, avail, 0, "", f.meta, pay)
+                let mut jm: map[str, str] = b.jobs
+                jm.set(jkey, rec)
+                b.jobs = jm
+                b.dlq_total = b.dlq_total + 1
+            }
+            None => {}
+        }
+    }
+
+    if str_eq(f.op, "REPLAY") {
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let prev_opt: opt[str] = b.jobs.get(jkey)
+        match prev_opt {
+            Some(prev) => {
+                let max_r: i64 = job_field_max_retries(prev)
+                let pay: str = job_field_payload(prev)
+                let rec: str = pack_job("ready", 0, max_r, f.ts_ms, 0, "", "", pay)
+                let mut jm: map[str, str] = b.jobs
+                jm.set(jkey, rec)
+                b.jobs = jm
+            }
+            None => {}
+        }
+    }
+
+    if str_eq(f.op, "PUB") {
+        let skey: str = scoped_stream_key(f.tenant, f.queue)
+        let cur: i64 = b.stream_offsets.get(skey).unwrap_or(0)
+        let next_off: i64 = cur + 1
+        let mut so: map[str, i64] = b.stream_offsets
+        so.set(skey, next_off)
+        b.stream_offsets = so
+        b.stream_names_nl = nl_add_unique(b.stream_names_nl, skey)
+
+        let ekey: str = scoped_stream_event_key(f.tenant, f.queue, next_off)
+        let eval: str = str_concat(str_concat(i64_to_str(f.ts_ms), "|"), f.payload)
+        let mut se: map[str, str] = b.stream_events
+        se.set(ekey, eval)
+        b.stream_events = se
+        b.published_total = b.published_total + 1
+    }
+
+    if str_eq(f.op, "SUB_ACK") {
+        let gkey: str = scoped_group_key(f.tenant, f.queue, f.item_id)
+        let off: i64 = parse_i64(f.meta)
+        let mut go: map[str, i64] = b.group_offsets
+        go.set(gkey, off)
+        b.group_offsets = go
+        b.group_keys_nl = nl_add_unique(b.group_keys_nl, gkey)
+    }
+
+    if str_eq(f.op, "CRON_ADD") {
+        let interval_ms: i64 = parse_i64(field_at(f.meta, "|", 0))
+        let next_run_ms: i64 = parse_i64(field_at(f.meta, "|", 1))
+        let ckey: str = scoped_cron_key(f.tenant, f.item_id)
+        let crec: str = pack_cron(f.queue, interval_ms, next_run_ms, f.payload)
+        let mut cm: map[str, str] = b.cron_jobs
+        cm.set(ckey, crec)
+        b.cron_jobs = cm
+        b.cron_names_nl = nl_add_unique(b.cron_names_nl, ckey)
+    }
+
+    if str_eq(f.op, "CRON_ADV") {
+        let ckey: str = scoped_cron_key(f.tenant, f.item_id)
+        let new_next: i64 = parse_i64(f.meta)
+        let prev_opt: opt[str] = b.cron_jobs.get(ckey)
+        match prev_opt {
+            Some(prev) => {
+                let q: str = cron_field_queue(prev)
+                let iv: i64 = cron_field_interval(prev)
+                let pay: str = cron_field_payload(prev)
+                let mut cm: map[str, str] = b.cron_jobs
+                cm.set(ckey, pack_cron(q, iv, new_next, pay))
+                b.cron_jobs = cm
+                b.cron_fired_total = b.cron_fired_total + 1
+            }
+            None => {}
+        }
+    }
+
+    b.seq = f.seq
+    b.last_leaf = f.leaf_hex
+    b.leaves_nl = nl_append(b.leaves_nl, f.leaf_hex)
+    return b
+}
+
+pub fn load_snapshot_buf(b_in: ConduitBroker, buf: str) -> res[ConduitBroker, str] {
+    let mut b: ConduitBroker = b_in
+    let total: i64 = str_len(buf)
+    if total == 0 {
+        return Ok(b)
+    }
+    let first_nl: i64 = find_char(buf, "\n", 0)
+    if first_nl < 0 {
+        return Err("corrupt snapshot header")
+    }
+    let hdr: str = str_slice(buf, 0, first_nl)
+    if !str_eq(field_at(hdr, "|", 0), "CND1SNAP") {
+        return Err("invalid snapshot magic")
+    }
+    let snap_seq: i64 = parse_i64(field_at(hdr, "|", 1))
+    let snap_root: str = field_at(hdr, "|", 2)
+    let snap_next: i64 = parse_i64(field_at(hdr, "|", 3))
+    b.base_seq = snap_seq
+    b.base_root = snap_root
+    b.seq = snap_seq
+    b.last_leaf = snap_root
+    if snap_next > b.next_job_num {
+        b.next_job_num = snap_next
+    }
+
+    let mut pos: i64 = first_nl + 1
+    while pos < total {
+        let p_kind: i64 = find_char(buf, "|", pos)
+        if p_kind < 0 { return Err("corrupt snapshot entry kind") }
+        let kind: str = str_slice(buf, pos, p_kind)
+
+        let p_klen: i64 = find_char(buf, "|", p_kind + 1)
+        if p_klen < 0 { return Err("corrupt snapshot key len") }
+        let klen: i64 = parse_i64(str_slice(buf, p_kind + 1, p_klen))
+        let k_start: i64 = p_klen + 1
+        let k_end: i64 = k_start + klen
+        if klen < 0 || k_end >= total { return Err("corrupt snapshot key slice") }
+        let key: str = str_slice(buf, k_start, k_end)
+
+        let p_vlen: i64 = find_char(buf, "|", k_end + 1)
+        if p_vlen < 0 { return Err("corrupt snapshot val len") }
+        let vlen: i64 = parse_i64(str_slice(buf, k_end + 1, p_vlen))
+        let v_start: i64 = p_vlen + 1
+        let v_end: i64 = v_start + vlen
+        if vlen < 0 || v_end > total { return Err("corrupt snapshot val slice") }
+        let val: str = str_slice(buf, v_start, v_end)
+
+        let p_nl: i64 = find_char(buf, "\n", v_end)
+        if p_nl < 0 { return Err("corrupt snapshot newline") }
+
+        if str_eq(kind, "JOB") {
+            let mut jm: map[str, str] = b.jobs
+            jm.set(key, val)
+            b.jobs = jm
+            b.job_ids_nl = nl_add_unique(b.job_ids_nl, key)
+        }
+        if str_eq(kind, "IDEM") {
+            let mut im: map[str, str] = b.idem_index
+            im.set(key, val)
+            b.idem_index = im
+            b.idem_keys_nl = nl_add_unique(b.idem_keys_nl, key)
+        }
+        if str_eq(kind, "SOFF") {
+            let mut so: map[str, i64] = b.stream_offsets
+            so.set(key, parse_i64(val))
+            b.stream_offsets = so
+            b.stream_names_nl = nl_add_unique(b.stream_names_nl, key)
+        }
+        if str_eq(kind, "SEVT") {
+            let mut se: map[str, str] = b.stream_events
+            se.set(key, val)
+            b.stream_events = se
+        }
+        if str_eq(kind, "GOFF") {
+            let mut go: map[str, i64] = b.group_offsets
+            go.set(key, parse_i64(val))
+            b.group_offsets = go
+            b.group_keys_nl = nl_add_unique(b.group_keys_nl, key)
+        }
+        if str_eq(kind, "CRON") {
+            let mut cm: map[str, str] = b.cron_jobs
+            cm.set(key, val)
+            b.cron_jobs = cm
+            b.cron_names_nl = nl_add_unique(b.cron_names_nl, key)
+        }
+        pos = p_nl + 1
+    }
+    return Ok(b)
+}
+
+pub fn conduit_open(dir: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if str_len(dir) == 0 || str_contains(dir, "..") {
+        return Err("invalid broker directory")
+    }
+    if !fs_exists(dir) {
+        let mk: res[i64, str] = fs_mkdir(dir)
+        match mk {
+            Ok(_) => {}
+            Err(e) => return Err(str_concat("mkdir failed: ", e)),
+        }
+    }
+    let mut b: ConduitBroker = conduit_empty_broker(dir)
+
+    if fs_exists(b.snap_path) {
+        let sraw: res[str, str] = fs_read(b.snap_path)
+        match sraw {
+            Ok(sbuf) => {
+                let loaded: res[ConduitBroker, str] = load_snapshot_buf(b, sbuf)
+                match loaded {
+                    Ok(nb) => { b = nb }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(str_concat("snapshot read failed: ", e)),
+        }
+    }
+
+    if fs_exists(b.wal_path) {
+        let wraw: res[str, str] = fs_read(b.wal_path)
+        match wraw {
+            Ok(wbuf) => {
+                let wlen: i64 = str_len(wbuf)
+                let mut pos: i64 = 0
+                let mut stop: bool = false
+                while pos < wlen && !stop {
+                    let dec: LogDecodeResult = log_decode_frame(wbuf, pos)
+                    if !dec.ok {
+                        let next_nl: i64 = find_char(wbuf, "\n", pos)
+                        if next_nl >= 0 && next_nl + 1 < wlen {
+                            return Err("WAL integrity error: tampered mid-log frame")
+                        }
+                        b.torn_tail = true
+                        b.wal_valid_len = pos
+                        stop = true
+                    } else {
+                        let f: LogFrame = dec.frame
+                        if f.seq != b.seq + 1 {
+                            return Err("WAL integrity error: non-monotonic sequence")
+                        }
+                        if !ct_eq(f.prev_hex, b.last_leaf) {
+                            return Err("WAL integrity error: broken BLAKE2b hash chain")
+                        }
+                        b = apply_frame_in_mem(b, f)
+                        pos = f.end_pos
+                        b.wal_valid_len = pos
+                    }
+                }
+            }
+            Err(e) => return Err(str_concat("WAL read failed: ", e)),
+        }
+    }
+
+    return Ok(b)
+}
+
+pub fn repair_torn_tail_if_needed(b_in: ConduitBroker) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write]
+{
+    let mut b: ConduitBroker = b_in
+    if !b.torn_tail {
+        return Ok(b)
+    }
+    let wraw: res[str, str] = fs_read(b.wal_path)
+    match wraw {
+        Ok(wbuf) => {
+            let clean: str = str_slice(wbuf, 0, b.wal_valid_len)
+            let wr: res[i64, str] = fs_write_atomic(b.wal_path, clean)
+            match wr {
+                Ok(_) => {
+                    b.torn_tail = false
+                    return Ok(b)
+                }
+                Err(e) => return Err(str_concat("failed to repair torn WAL tail: ", e)),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    return Ok(b)
+}
+
+pub fn append_op(
+    b_in: ConduitBroker,
+    op: str,
+    tenant: str,
+    queue: str,
+    item_id: str,
+    payload: str,
+    meta: str
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let repaired: res[ConduitBroker, str] = repair_torn_tail_if_needed(b_in)
+    match repaired {
+        Err(e) => return Err(e),
+        Ok(b0) => {
+            let mut b: ConduitBroker = b0
+            let next_seq: i64 = b.seq + 1
+            let now_ms: i64 = clock_now_ms()
+            let t: str = norm_tenant(tenant)
+            let encoded: str = log_encode_frame(next_seq, now_ms, op, t, queue, item_id, payload, meta, b.last_leaf)
+            let ap: res[i64, str] = fs_append(b.wal_path, encoded)
+            match ap {
+                Err(e) => return Err(str_concat("WAL append failed: ", e)),
+                Ok(_) => {
+                    let dec: LogDecodeResult = log_decode_frame(encoded, 0)
+                    if !dec.ok {
+                        return Err("internal error: failed to decode encoded WAL frame")
+                    }
+                    b = apply_frame_in_mem(b, dec.frame)
+                    b.wal_valid_len = b.wal_valid_len + str_len(encoded)
+                    return Ok(b)
+                }
+            }
+        }
+    }
+    return Err("unreachable")
+}
+
+pub fn conduit_enqueue(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue: str,
+    payload: str,
+    delay_ms: i64,
+    max_retries: i64,
+    idem_key: str
+) -> EnqueueOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) {
+        return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: "invalid queue name" }
+    }
+    let t: str = norm_tenant(tenant)
+    if str_len(idem_key) > 0 {
+        let ikey: str = scoped_idem_key(t, queue, idem_key)
+        let existing: opt[str] = b_in.idem_index.get(ikey)
+        match existing {
+            Some(eid) => {
+                return EnqueueOutcome { broker: b_in, job_id: eid, deduplicated: true, err: "" }
+            }
+            None => {}
+        }
+    }
+    let mut retries: i64 = max_retries
+    if retries <= 0 {
+        retries = 3
+    }
+    let mut dms: i64 = delay_ms
+    if dms < 0 {
+        dms = 0
+    }
+    let now_ms: i64 = clock_now_ms()
+    let avail_at: i64 = now_ms + dms
+    let jid: str = str_concat("job_", i64_to_str(b_in.next_job_num))
+    let mut meta: str = i64_to_str(avail_at)
+    meta = str_concat(meta, "|")
+    meta = str_concat(meta, i64_to_str(retries))
+    meta = str_concat(meta, "|")
+    meta = str_concat(meta, idem_key)
+
+    let ap: res[ConduitBroker, str] = append_op(b_in, "ENQ", t, queue, jid, payload, meta)
+    match ap {
+        Ok(nb) => return EnqueueOutcome { broker: nb, job_id: jid, deduplicated: false, err: "" },
+        Err(e) => return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: e },
+    }
+    return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: "unreachable" }
+}
+
+pub fn empty_lease_info() -> LeaseInfo {
+    return LeaseInfo { found: false, job_id: "", queue: "", worker_id: "", attempt: 0, payload: "" }
+}
+
+pub fn conduit_lease_open(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue: str,
+    worker_id: str,
+    lease_ms: i64
+) -> LeaseOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) || !is_safe_ident(worker_id) {
+        return LeaseOutcome { broker: b_in, info: empty_lease_info() }
+    }
+    let t: str = norm_tenant(tenant)
+    let prefix: str = str_concat(str_concat(t, "::"), str_concat(queue, "::"))
+    let plen: i64 = str_len(prefix)
+    let now_ms: i64 = clock_now_ms()
+    let mut ttl: i64 = lease_ms
+    if ttl <= 0 {
+        ttl = 30000
+    }
+
+    let n: i64 = nl_count(b_in.job_ids_nl)
+    let mut i: i64 = 0
+    while i < n {
+        let jkey: str = nl_at(b_in.job_ids_nl, i)
+        if str_starts_with(jkey, prefix) {
+            let rec_opt: opt[str] = b_in.jobs.get(jkey)
+            match rec_opt {
+                Some(rec) => {
+                    let st: str = job_field_state(rec)
+                    let avail: i64 = job_field_available_at(rec)
+                    let luntil: i64 = job_field_lease_until(rec)
+                    let is_ready: bool = str_eq(st, "ready") && avail <= now_ms
+                    let is_expired_lease: bool = str_eq(st, "leased") && luntil > 0 && luntil <= now_ms
+                    if is_ready || is_expired_lease {
+                        let jid: str = str_slice(jkey, plen, str_len(jkey))
+                        let lease_until: i64 = now_ms + ttl
+                        let meta: str = str_concat(str_concat(worker_id, "|"), i64_to_str(lease_until))
+                        let ap: res[ConduitBroker, str] = append_op(b_in, "LEASE", t, queue, jid, "", meta)
+                        match ap {
+                            Ok(nb) => {
+                                let att: i64 = job_field_attempt(rec) + 1
+                                let pay: str = job_field_payload(rec)
+                                return LeaseOutcome {
+                                    broker: nb,
+                                    info: LeaseInfo {
+                                        found: true,
+                                        job_id: jid,
+                                        queue: queue,
+                                        worker_id: worker_id,
+                                        attempt: att,
+                                        payload: pay,
+                                    },
+                                }
+                            }
+                            Err(_) => {
+                                return LeaseOutcome { broker: b_in, info: empty_lease_info() }
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        i = i + 1
+    }
+    return LeaseOutcome { broker: b_in, info: empty_lease_info() }
+}
+
+pub fn pack_lease_token(tenant: str, queue: str, job_id: str) -> str {
+    let mut s: str = norm_tenant(tenant)
+    s = str_concat(s, "|")
+    s = str_concat(s, queue)
+    s = str_concat(s, "|")
+    s = str_concat(s, job_id)
+    return s
+}
+
+pub fn conduit_lease_begin(tenant: str, info: LeaseInfo) -> DeliveryLease {
+    return DeliveryLease {
+        token: pack_lease_token(tenant, info.queue, info.job_id),
+    }
+}
+
+pub fn conduit_ack(b_in: ConduitBroker, lease: DeliveryLease) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let tok: str = lease.token
+    let t: str = field_at(tok, "|", 0)
+    let q: str = field_at(tok, "|", 1)
+    let jid: str = field_at(tok, "|", 2)
+    let jkey: str = scoped_job_key(t, q, jid)
+    if b_in.jobs.get(jkey).is_none() {
+        return Err("job not found")
+    }
+    return append_op(b_in, "ACK", t, q, jid, "", "")
+}
+
+pub fn conduit_nack(
+    b_in: ConduitBroker,
+    lease: DeliveryLease,
+    reason: str,
+    base_backoff_ms: i64
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let tok: str = lease.token
+    let t: str = field_at(tok, "|", 0)
+    let q: str = field_at(tok, "|", 1)
+    let jid: str = field_at(tok, "|", 2)
+    let jkey: str = scoped_job_key(t, q, jid)
+    let rec_opt: opt[str] = b_in.jobs.get(jkey)
+    match rec_opt {
+        None => return Err("job not found"),
+        Some(rec) => {
+            let att: i64 = job_field_attempt(rec)
+            let max_r: i64 = job_field_max_retries(rec)
+            let now_ms: i64 = clock_now_ms()
+            let clean_reason: str = str_replace(reason, "|", "/")
+            let mut next_state: str = "ready"
+            let mut next_avail: i64 = now_ms + compute_backoff_ms(base_backoff_ms, att)
+            if att >= max_r {
+                next_state = "dlq"
+                next_avail = now_ms
+            }
+            let mut meta: str = next_state
+            meta = str_concat(meta, "|")
+            meta = str_concat(meta, i64_to_str(next_avail))
+            meta = str_concat(meta, "|")
+            meta = str_concat(meta, clean_reason)
+            return append_op(b_in, "NACK", t, q, jid, "", meta)
+        }
+    }
+    return Err("unreachable")
+}
+
+pub fn conduit_dead_letter(b_in: ConduitBroker, lease: DeliveryLease, reason: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let tok: str = lease.token
+    let t: str = field_at(tok, "|", 0)
+    let q: str = field_at(tok, "|", 1)
+    let jid: str = field_at(tok, "|", 2)
+    let jkey: str = scoped_job_key(t, q, jid)
+    if b_in.jobs.get(jkey).is_none() {
+        return Err("job not found")
+    }
+    let clean_reason: str = str_replace(reason, "|", "/")
+    return append_op(b_in, "DLQ", t, q, jid, "", clean_reason)
+}
+
+pub fn find_job_queue(b: ConduitBroker, tenant: str, job_id: str) -> str {
+    let t: str = norm_tenant(tenant)
+    let tpref: str = str_concat(t, "::")
+    let suffix: str = str_concat("::", job_id)
+    let n: i64 = nl_count(b.job_ids_nl)
+    let mut i: i64 = 0
+    while i < n {
+        let jkey: str = nl_at(b.job_ids_nl, i)
+        if str_starts_with(jkey, tpref) && str_ends_with(jkey, suffix) {
+            let mid: str = str_slice(jkey, str_len(tpref), str_len(jkey) - str_len(suffix))
+            return mid
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+pub fn conduit_ack_by_id(b_in: ConduitBroker, tenant: str, queue_hint: str, job_id: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let mut q: str = queue_hint
+    if str_len(q) == 0 {
+        q = find_job_queue(b_in, tenant, job_id)
+    }
+    if str_len(q) == 0 {
+        return Err("job not found")
+    }
+    let lease: DeliveryLease = DeliveryLease {
+        token: pack_lease_token(tenant, q, job_id),
+    }
+    return conduit_ack(b_in, lease)
+}
+
+pub fn conduit_nack_by_id(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue_hint: str,
+    job_id: str,
+    reason: str,
+    base_backoff_ms: i64
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let mut q: str = queue_hint
+    if str_len(q) == 0 {
+        q = find_job_queue(b_in, tenant, job_id)
+    }
+    if str_len(q) == 0 {
+        return Err("job not found")
+    }
+    let lease: DeliveryLease = DeliveryLease {
+        token: pack_lease_token(tenant, q, job_id),
+    }
+    return conduit_nack(b_in, lease, reason, base_backoff_ms)
+}
+
+pub fn conduit_dlq_list_json(b: ConduitBroker, tenant: str, queue: str) -> str {
+    let t: str = norm_tenant(tenant)
+    let prefix: str = str_concat(str_concat(t, "::"), str_concat(queue, "::"))
+    let plen: i64 = str_len(prefix)
+    let n: i64 = nl_count(b.job_ids_nl)
+    let mut out: str = "["
+    let mut first: bool = true
+    let mut i: i64 = 0
+    while i < n {
+        let jkey: str = nl_at(b.job_ids_nl, i)
+        if str_starts_with(jkey, prefix) {
+            let rec_opt: opt[str] = b.jobs.get(jkey)
+            match rec_opt {
+                Some(rec) => {
+                    if str_eq(job_field_state(rec), "dlq") {
+                        if !first { out = str_concat(out, ",") }
+                        first = false
+                        let jid: str = str_slice(jkey, plen, str_len(jkey))
+                        out = str_concat(out, "{\"job_id\":")
+                        out = str_concat(out, json_quote(jid))
+                        out = str_concat(out, ",\"attempts\":")
+                        out = str_concat(out, i64_to_str(job_field_attempt(rec)))
+                        out = str_concat(out, ",\"reason\":")
+                        out = str_concat(out, json_quote(job_field_reason(rec)))
+                        out = str_concat(out, ",\"payload\":")
+                        out = str_concat(out, json_quote(job_field_payload(rec)))
+                        out = str_concat(out, "}")
+                    }
+                }
+                None => {}
+            }
+        }
+        i = i + 1
+    }
+    return str_concat(out, "]")
+}
+
+pub fn conduit_dlq_replay(b_in: ConduitBroker, tenant: str, queue: str, job_id: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    let t: str = norm_tenant(tenant)
+    let jkey: str = scoped_job_key(t, queue, job_id)
+    let rec_opt: opt[str] = b_in.jobs.get(jkey)
+    match rec_opt {
+        None => return Err("job not found"),
+        Some(rec) => {
+            if !str_eq(job_field_state(rec), "dlq") {
+                return Err("job is not in DLQ")
+            }
+            return append_op(b_in, "REPLAY", t, queue, job_id, "", "")
+        }
+    }
+    return Err("unreachable")
+}
+
+pub fn conduit_publish(b_in: ConduitBroker, tenant: str, stream: str, payload: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(stream) {
+        return Err("invalid stream name")
+    }
+    return append_op(b_in, "PUB", norm_tenant(tenant), stream, "", payload, "")
+}
+
+pub fn conduit_stream_read_json(b: ConduitBroker, tenant: str, stream: str, group: str, limit: i64) -> str {
+    let t: str = norm_tenant(tenant)
+    let skey: str = scoped_stream_key(t, stream)
+    let latest: i64 = b.stream_offsets.get(skey).unwrap_or(0)
+    let gkey: str = scoped_group_key(t, stream, group)
+    let committed: i64 = b.group_offsets.get(gkey).unwrap_or(0)
+    let mut lim: i64 = limit
+    if lim <= 0 { lim = 50 }
+
+    let mut out: str = "["
+    let mut count: i64 = 0
+    let mut off: i64 = committed + 1
+    while off <= latest && count < lim {
+        let ekey: str = scoped_stream_event_key(t, stream, off)
+        let ev_opt: opt[str] = b.stream_events.get(ekey)
+        match ev_opt {
+            Some(ev) => {
+                if count > 0 { out = str_concat(out, ",") }
+                let sep: i64 = find_char(ev, "|", 0)
+                let mut ts_s: str = "0"
+                let mut pay: str = ev
+                if sep >= 0 {
+                    ts_s = str_slice(ev, 0, sep)
+                    pay = str_slice(ev, sep + 1, str_len(ev))
+                }
+                out = str_concat(out, "{\"offset\":")
+                out = str_concat(out, i64_to_str(off))
+                out = str_concat(out, ",\"ts_ms\":")
+                out = str_concat(out, ts_s)
+                out = str_concat(out, ",\"payload\":")
+                out = str_concat(out, json_quote(pay))
+                out = str_concat(out, "}")
+                count = count + 1
+            }
+            None => {}
+        }
+        off = off + 1
+    }
+    return str_concat(out, "]")
+}
+
+pub fn conduit_stream_commit(
+    b_in: ConduitBroker,
+    tenant: str,
+    stream: str,
+    group: str,
+    offset: i64
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(stream) || !is_safe_ident(group) {
+        return Err("invalid stream or group name")
+    }
+    if offset < 0 {
+        return Err("offset must be >= 0")
+    }
+    return append_op(b_in, "SUB_ACK", norm_tenant(tenant), stream, group, "", i64_to_str(offset))
+}
+
+pub fn conduit_cron_add(
+    b_in: ConduitBroker,
+    tenant: str,
+    name: str,
+    queue: str,
+    interval_ms: i64,
+    payload: str
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(name) || !is_safe_ident(queue) {
+        return Err("invalid cron or queue name")
+    }
+    if interval_ms <= 0 {
+        return Err("interval_ms must be > 0")
+    }
+    let now_ms: i64 = clock_now_ms()
+    let meta: str = str_concat(str_concat(i64_to_str(interval_ms), "|"), i64_to_str(now_ms))
+    return append_op(b_in, "CRON_ADD", norm_tenant(tenant), queue, name, payload, meta)
+}
+
+pub struct CronTickOutcome {
+    broker: ConduitBroker,
+    fired: i64,
+    err: str,
+}
+
+pub fn conduit_cron_tick(b_in: ConduitBroker, tenant: str) -> CronTickOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    let mut b: ConduitBroker = b_in
+    let t: str = norm_tenant(tenant)
+    let prefix: str = str_concat(t, "::")
+    let plen: i64 = str_len(prefix)
+    let now_ms: i64 = clock_now_ms()
+    let n: i64 = nl_count(b.cron_names_nl)
+    let mut fired: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ckey: str = nl_at(b.cron_names_nl, i)
+        if str_starts_with(ckey, prefix) {
+            let crec_opt: opt[str] = b.cron_jobs.get(ckey)
+            match crec_opt {
+                Some(crec) => {
+                    let next_run: i64 = cron_field_next_run(crec)
+                    if next_run <= now_ms {
+                        let q: str = cron_field_queue(crec)
+                        let iv: i64 = cron_field_interval(crec)
+                        let pay: str = cron_field_payload(crec)
+                        let cname: str = str_slice(ckey, plen, str_len(ckey))
+                        let enq: EnqueueOutcome = conduit_enqueue(b, t, q, pay, 0, 3, "")
+                        if str_len(enq.err) > 0 {
+                            return CronTickOutcome { broker: enq.broker, fired: fired, err: enq.err }
+                        }
+                        b = enq.broker
+                        let adv: res[ConduitBroker, str] = append_op(b, "CRON_ADV", t, q, cname, "", i64_to_str(now_ms + iv))
+                        match adv {
+                            Ok(nb) => {
+                                b = nb
+                                fired = fired + 1
+                            }
+                            Err(e) => return CronTickOutcome { broker: b, fired: fired, err: e },
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        i = i + 1
+    }
+    return CronTickOutcome { broker: b, fired: fired, err: "" }
+}
+
+pub fn conduit_merkle_current_root(b: ConduitBroker) -> str {
+    if str_len(b.leaves_nl) == 0 {
+        return b.base_root
+    }
+    return conduit_merkle_root(b.leaves_nl)
+}
+
+pub fn conduit_stats(b: ConduitBroker) -> BrokerStats {
+    let mut ready: i64 = 0
+    let mut leased: i64 = 0
+    let mut done: i64 = 0
+    let mut dlq: i64 = 0
+    let jn: i64 = nl_count(b.job_ids_nl)
+    let mut i: i64 = 0
+    while i < jn {
+        let jkey: str = nl_at(b.job_ids_nl, i)
+        let rec_opt: opt[str] = b.jobs.get(jkey)
+        match rec_opt {
+            Some(rec) => {
+                let st: str = job_field_state(rec)
+                if str_eq(st, "ready") { ready = ready + 1 }
+                if str_eq(st, "leased") { leased = leased + 1 }
+                if str_eq(st, "done") { done = done + 1 }
+                if str_eq(st, "dlq") { dlq = dlq + 1 }
+            }
+            None => {}
+        }
+        i = i + 1
+    }
+    let mut sevts: i64 = 0
+    let sn: i64 = nl_count(b.stream_names_nl)
+    let mut k: i64 = 0
+    while k < sn {
+        let skey: str = nl_at(b.stream_names_nl, k)
+        sevts = sevts + b.stream_offsets.get(skey).unwrap_or(0)
+        k = k + 1
+    }
+    return BrokerStats {
+        seq: b.seq,
+        ready_jobs: ready,
+        leased_jobs: leased,
+        done_jobs: done,
+        dlq_jobs: dlq,
+        stream_events: sevts,
+        cron_jobs: nl_count(b.cron_names_nl),
+        wal_frames: nl_count(b.leaves_nl),
+        merkle_root: conduit_merkle_current_root(b),
+        torn_tail_repaired: b.torn_tail,
+    }
+}
+
+pub fn conduit_verify_on_disk(b: ConduitBroker) -> VerifyResult
+    uses [FS.Read]
+{
+    if !fs_exists(b.wal_path) {
+        return VerifyResult { ok: true, checked_frames: 0, merkle_root: b.base_root, err: "" }
+    }
+    let wraw: res[str, str] = fs_read(b.wal_path)
+    match wraw {
+        Err(e) => return VerifyResult { ok: false, checked_frames: 0, merkle_root: "", err: e },
+        Ok(wbuf) => {
+            let wlen: i64 = str_len(wbuf)
+            let mut pos: i64 = 0
+            let mut checked: i64 = 0
+            let mut expected_seq: i64 = b.base_seq + 1
+            let mut expected_prev: str = b.base_root
+            let mut leaves: str = ""
+            while pos < wlen {
+                let dec: LogDecodeResult = log_decode_frame(wbuf, pos)
+                if !dec.ok {
+                    return VerifyResult { ok: false, checked_frames: checked, merkle_root: "", err: "corrupt or tampered WAL frame" }
+                }
+                let f: LogFrame = dec.frame
+                if f.seq != expected_seq {
+                    return VerifyResult { ok: false, checked_frames: checked, merkle_root: "", err: "non-monotonic WAL sequence" }
+                }
+                if !ct_eq(f.prev_hex, expected_prev) {
+                    return VerifyResult { ok: false, checked_frames: checked, merkle_root: "", err: "broken BLAKE2b hash chain" }
+                }
+                leaves = nl_append(leaves, f.leaf_hex)
+                expected_prev = f.leaf_hex
+                expected_seq = expected_seq + 1
+                checked = checked + 1
+                pos = f.end_pos
+            }
+            let mut root: str = b.base_root
+            if str_len(leaves) > 0 {
+                root = conduit_merkle_root(leaves)
+            }
+            return VerifyResult { ok: true, checked_frames: checked, merkle_root: root, err: "" }
+        }
+    }
+    return VerifyResult { ok: false, checked_frames: 0, merkle_root: "", err: "unreachable" }
+}
+
+pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write]
+{
+    let mut b: ConduitBroker = b_in
+    let root: str = conduit_merkle_current_root(b)
+    let mut snap: str = snap_encode_header(b.seq, root, b.next_job_num)
+
+    let jn: i64 = nl_count(b.job_ids_nl)
+    let mut i: i64 = 0
+    while i < jn {
+        let jkey: str = nl_at(b.job_ids_nl, i)
+        let rec_opt: opt[str] = b.jobs.get(jkey)
+        match rec_opt {
+            Some(rec) => { snap = str_concat(snap, snap_encode_entry("JOB", jkey, rec)) }
+            None => {}
+        }
+        i = i + 1
+    }
+
+    let in_cnt: i64 = nl_count(b.idem_keys_nl)
+    let mut j: i64 = 0
+    while j < in_cnt {
+        let ikey: str = nl_at(b.idem_keys_nl, j)
+        let val_opt: opt[str] = b.idem_index.get(ikey)
+        match val_opt {
+            Some(v) => { snap = str_concat(snap, snap_encode_entry("IDEM", ikey, v)) }
+            None => {}
+        }
+        j = j + 1
+    }
+
+    let sn: i64 = nl_count(b.stream_names_nl)
+    let mut s_idx: i64 = 0
+    while s_idx < sn {
+        let skey: str = nl_at(b.stream_names_nl, s_idx)
+        let max_off: i64 = b.stream_offsets.get(skey).unwrap_or(0)
+        snap = str_concat(snap, snap_encode_entry("SOFF", skey, i64_to_str(max_off)))
+        let mut off: i64 = 1
+        while off <= max_off {
+            let ekey: str = str_concat(str_concat(skey, "::"), i64_to_str(off))
+            let ev_opt: opt[str] = b.stream_events.get(ekey)
+            match ev_opt {
+                Some(ev) => { snap = str_concat(snap, snap_encode_entry("SEVT", ekey, ev)) }
+                None => {}
+            }
+            off = off + 1
+        }
+        s_idx = s_idx + 1
+    }
+
+    let gn: i64 = nl_count(b.group_keys_nl)
+    let mut g_idx: i64 = 0
+    while g_idx < gn {
+        let gkey: str = nl_at(b.group_keys_nl, g_idx)
+        let goff: i64 = b.group_offsets.get(gkey).unwrap_or(0)
+        snap = str_concat(snap, snap_encode_entry("GOFF", gkey, i64_to_str(goff)))
+        g_idx = g_idx + 1
+    }
+
+    let cn: i64 = nl_count(b.cron_names_nl)
+    let mut c_idx: i64 = 0
+    while c_idx < cn {
+        let ckey: str = nl_at(b.cron_names_nl, c_idx)
+        let crec_opt: opt[str] = b.cron_jobs.get(ckey)
+        match crec_opt {
+            Some(crec) => { snap = str_concat(snap, snap_encode_entry("CRON", ckey, crec)) }
+            None => {}
+        }
+        c_idx = c_idx + 1
+    }
+
+    let ws: res[i64, str] = fs_write_atomic(b.snap_path, snap)
+    match ws {
+        Err(e) => return Err(str_concat("snapshot write failed: ", e)),
+        Ok(_) => {
+            let ww: res[i64, str] = fs_write_atomic(b.wal_path, "")
+            match ww {
+                Err(e) => return Err(str_concat("WAL reset failed: ", e)),
+                Ok(_) => {
+                    b.base_seq = b.seq
+                    b.base_root = root
+                    b.last_leaf = root
+                    b.leaves_nl = ""
+                    b.torn_tail = false
+                    b.wal_valid_len = 0
+                    return Ok(b)
+                }
+            }
+        }
+    }
+    return Err("unreachable")
+}
+
+pub fn conduit_prometheus_metrics(b: ConduitBroker) -> str {
+    let st: BrokerStats = conduit_stats(b)
+    let mut m: str = "# HELP conduit_wal_seq Current monotonic WAL sequence number\n"
+    m = str_concat(m, "# TYPE conduit_wal_seq counter\nconduit_wal_seq ")
+    m = str_concat(m, i64_to_str(st.seq))
+    m = str_concat(m, "\n# HELP conduit_jobs_ready Number of ready jobs\n# TYPE conduit_jobs_ready gauge\nconduit_jobs_ready ")
+    m = str_concat(m, i64_to_str(st.ready_jobs))
+    m = str_concat(m, "\n# HELP conduit_jobs_leased Number of leased in-flight jobs\n# TYPE conduit_jobs_leased gauge\nconduit_jobs_leased ")
+    m = str_concat(m, i64_to_str(st.leased_jobs))
+    m = str_concat(m, "\n# HELP conduit_jobs_done Number of completed jobs\n# TYPE conduit_jobs_done gauge\nconduit_jobs_done ")
+    m = str_concat(m, i64_to_str(st.done_jobs))
+    m = str_concat(m, "\n# HELP conduit_jobs_dlq Number of dead-lettered jobs\n# TYPE conduit_jobs_dlq gauge\nconduit_jobs_dlq ")
+    m = str_concat(m, i64_to_str(st.dlq_jobs))
+    m = str_concat(m, "\n# HELP conduit_stream_events_total Total events stored across streams\n# TYPE conduit_stream_events_total counter\nconduit_stream_events_total ")
+    m = str_concat(m, i64_to_str(st.stream_events))
+    m = str_concat(m, "\n# HELP conduit_cron_schedules Number of registered cron schedules\n# TYPE conduit_cron_schedules gauge\nconduit_cron_schedules ")
+    m = str_concat(m, i64_to_str(st.cron_jobs))
+    m = str_concat(m, "\n# HELP conduit_jobs_enqueued_total Total jobs enqueued since open\n# TYPE conduit_jobs_enqueued_total counter\nconduit_jobs_enqueued_total ")
+    m = str_concat(m, i64_to_str(b.enqueued_total))
+    m = str_concat(m, "\n# HELP conduit_jobs_acked_total Total jobs acknowledged since open\n# TYPE conduit_jobs_acked_total counter\nconduit_jobs_acked_total ")
+    m = str_concat(m, i64_to_str(b.acked_total))
+    m = str_concat(m, "\n# HELP conduit_jobs_nacked_total Total jobs nacked since open\n# TYPE conduit_jobs_nacked_total counter\nconduit_jobs_nacked_total ")
+    m = str_concat(m, i64_to_str(b.nacked_total))
+    m = str_concat(m, "\n")
+    return m
+}

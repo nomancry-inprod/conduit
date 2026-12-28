@@ -1,0 +1,453 @@
+mod cql
+
+import types
+import merkle
+import engine
+
+// ConduitQL Command Parser & Dispatcher.
+// Scoped to [FS.Read, FS.Write, Clock] — zero network capabilities.
+
+pub struct CqlExecResult {
+    broker: ConduitBroker,
+    res: CmdResult,
+}
+
+pub fn cql_ok(status: i64, body_json: str) -> CmdResult {
+    return CmdResult { ok: true, status: status, body_json: body_json, err: "" }
+}
+
+pub fn cql_err(status: i64, msg: str) -> CmdResult {
+    let body: str = str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(msg)), "}")
+    return CmdResult { ok: false, status: status, body_json: body, err: msg }
+}
+
+pub fn next_tok_end(s: str, start: i64) -> i64 {
+    let n: i64 = str_len(s)
+    let mut i: i64 = start
+    while i < n && !str_eq(str_slice(s, i, i + 1), " ") && !str_eq(str_slice(s, i, i + 1), "\t") {
+        i = i + 1
+    }
+    return i
+}
+
+pub fn skip_ws(s: str, start: i64) -> i64 {
+    let n: i64 = str_len(s)
+    let mut i: i64 = start
+    while i < n && (str_eq(str_slice(s, i, i + 1), " ") || str_eq(str_slice(s, i, i + 1), "\t")) {
+        i = i + 1
+    }
+    return i
+}
+
+pub fn tok_at(s: str, idx: i64) -> str {
+    let n: i64 = str_len(s)
+    let mut pos: i64 = skip_ws(s, 0)
+    let mut cur: i64 = 0
+    while pos < n {
+        let end: i64 = next_tok_end(s, pos)
+        if cur == idx {
+            return str_slice(s, pos, end)
+        }
+        pos = skip_ws(s, end)
+        cur = cur + 1
+    }
+    return ""
+}
+
+pub fn rest_after_keyword(s: str, kw: str) -> str {
+    let needle: str = str_concat(str_concat(" ", kw), " ")
+    let n: i64 = str_len(s)
+    let kn: i64 = str_len(needle)
+    let mut i: i64 = 0
+    while i + kn <= n {
+        if str_eq(str_slice(s, i, i + kn), needle) {
+            return str_slice(s, i + kn, n)
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+pub fn rest_after_tok(s: str, idx: i64) -> str {
+    let n: i64 = str_len(s)
+    let mut pos: i64 = skip_ws(s, 0)
+    let mut cur: i64 = 0
+    while pos < n {
+        let end: i64 = next_tok_end(s, pos)
+        if cur == idx {
+            let nxt: i64 = skip_ws(s, end)
+            if nxt >= n { return "" }
+            return str_slice(s, nxt, n)
+        }
+        pos = skip_ws(s, end)
+        cur = cur + 1
+    }
+    return ""
+}
+
+pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlExecResult
+    uses [FS.Read, FS.Write, Clock]
+{
+    let cmd: str = str_trim(raw_cmd)
+    if str_len(cmd) == 0 {
+        return CqlExecResult { broker: b_in, res: cql_err(400, "empty command") }
+    }
+    let op: str = tok_at(cmd, 0)
+
+    if str_eq(op, "STATS") {
+        let st: BrokerStats = conduit_stats(b_in)
+        let mut j: str = "{\"ok\":true,\"seq\":"
+        j = str_concat(j, i64_to_str(st.seq))
+        j = str_concat(j, ",\"ready_jobs\":")
+        j = str_concat(j, i64_to_str(st.ready_jobs))
+        j = str_concat(j, ",\"leased_jobs\":")
+        j = str_concat(j, i64_to_str(st.leased_jobs))
+        j = str_concat(j, ",\"done_jobs\":")
+        j = str_concat(j, i64_to_str(st.done_jobs))
+        j = str_concat(j, ",\"dlq_jobs\":")
+        j = str_concat(j, i64_to_str(st.dlq_jobs))
+        j = str_concat(j, ",\"stream_events\":")
+        j = str_concat(j, i64_to_str(st.stream_events))
+        j = str_concat(j, ",\"cron_jobs\":")
+        j = str_concat(j, i64_to_str(st.cron_jobs))
+        j = str_concat(j, ",\"wal_frames\":")
+        j = str_concat(j, i64_to_str(st.wal_frames))
+        j = str_concat(j, ",\"merkle_root\":")
+        j = str_concat(j, json_quote(st.merkle_root))
+        j = str_concat(j, "}")
+        return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
+    }
+
+    if str_eq(op, "VERIFY") {
+        let vr: VerifyResult = conduit_verify_on_disk(b_in)
+        if !vr.ok {
+            return CqlExecResult { broker: b_in, res: cql_err(500, vr.err) }
+        }
+        let mut j: str = "{\"ok\":true,\"checked_frames\":"
+        j = str_concat(j, i64_to_str(vr.checked_frames))
+        j = str_concat(j, ",\"merkle_root\":")
+        j = str_concat(j, json_quote(vr.merkle_root))
+        j = str_concat(j, "}")
+        return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
+    }
+
+    if str_eq(op, "PROOF") {
+        let seq_num: i64 = parse_i64(tok_at(cmd, 1))
+        let idx: i64 = seq_num - b_in.base_seq - 1
+        let proof: str = conduit_merkle_proof(b_in.leaves_nl, idx)
+        if str_len(proof) == 0 {
+            return CqlExecResult { broker: b_in, res: cql_err(404, "sequence not in active WAL") }
+        }
+        let leaf: str = nl_at(b_in.leaves_nl, idx)
+        let root: str = conduit_merkle_current_root(b_in)
+        let valid: bool = conduit_merkle_verify(root, leaf, proof)
+        let mut j: str = "{\"ok\":true,\"seq\":"
+        j = str_concat(j, i64_to_str(seq_num))
+        j = str_concat(j, ",\"leaf\":")
+        j = str_concat(j, json_quote(leaf))
+        j = str_concat(j, ",\"root\":")
+        j = str_concat(j, json_quote(root))
+        j = str_concat(j, ",\"verified\":")
+        j = str_concat(j, json_encode_bool(valid))
+        j = str_concat(j, "}")
+        return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
+    }
+
+    if str_eq(op, "COMPACT") {
+        let cr: res[ConduitBroker, str] = conduit_compact(b_in)
+        match cr {
+            Ok(nb) => {
+                let mut j: str = "{\"ok\":true,\"compacted_seq\":"
+                j = str_concat(j, i64_to_str(nb.base_seq))
+                j = str_concat(j, ",\"merkle_root\":")
+                j = str_concat(j, json_quote(nb.base_root))
+                j = str_concat(j, "}")
+                return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+            }
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(500, e) },
+        }
+    }
+
+    if str_eq(op, "ENQUEUE") {
+        let queue: str = tok_at(cmd, 1)
+        if str_len(queue) == 0 {
+            return CqlExecResult { broker: b_in, res: cql_err(400, "missing queue name") }
+        }
+        let mut delay_ms: i64 = 0
+        let mut max_retries: i64 = 3
+        let mut idem_key: str = ""
+        let mut payload: str = rest_after_keyword(cmd, "PAYLOAD")
+        let mut ti: i64 = 2
+        let mut stop_opts: bool = false
+        while !stop_opts {
+            let t: str = tok_at(cmd, ti)
+            if str_len(t) == 0 || str_eq(t, "PAYLOAD") {
+                stop_opts = true
+            } else {
+                if str_eq(t, "DELAY") {
+                    delay_ms = parse_i64(tok_at(cmd, ti + 1))
+                    ti = ti + 2
+                } else {
+                    if str_eq(t, "RETRIES") {
+                        max_retries = parse_i64(tok_at(cmd, ti + 1))
+                        ti = ti + 2
+                    } else {
+                        if str_eq(t, "IDEM") {
+                            idem_key = tok_at(cmd, ti + 1)
+                            ti = ti + 2
+                        } else {
+                            if str_len(payload) == 0 {
+                                payload = rest_after_tok(cmd, ti - 1)
+                            }
+                            stop_opts = true
+                        }
+                    }
+                }
+            }
+        }
+        let enq: EnqueueOutcome = conduit_enqueue(b_in, tenant, queue, payload, delay_ms, max_retries, idem_key)
+        if str_len(enq.err) > 0 {
+            return CqlExecResult { broker: enq.broker, res: cql_err(400, enq.err) }
+        }
+        let mut j: str = "{\"ok\":true,\"job_id\":"
+        j = str_concat(j, json_quote(enq.job_id))
+        j = str_concat(j, ",\"queue\":")
+        j = str_concat(j, json_quote(queue))
+        j = str_concat(j, ",\"deduplicated\":")
+        j = str_concat(j, json_encode_bool(enq.deduplicated))
+        j = str_concat(j, "}")
+        return CqlExecResult { broker: enq.broker, res: cql_ok(200, j) }
+    }
+
+    if str_eq(op, "LEASE") {
+        let queue: str = tok_at(cmd, 1)
+        let mut worker: str = "worker_default"
+        let mut ttl_ms: i64 = 30000
+        let mut ti: i64 = 2
+        while str_len(tok_at(cmd, ti)) > 0 {
+            let t: str = tok_at(cmd, ti)
+            if str_eq(t, "WORKER") {
+                worker = tok_at(cmd, ti + 1)
+                ti = ti + 2
+            } else {
+                if str_eq(t, "TTL") {
+                    ttl_ms = parse_i64(tok_at(cmd, ti + 1))
+                    ti = ti + 2
+                } else {
+                    ti = ti + 1
+                }
+            }
+        }
+        let out: LeaseOutcome = conduit_lease_open(b_in, tenant, queue, worker, ttl_ms)
+        if !out.info.found {
+            return CqlExecResult { broker: out.broker, res: cql_ok(200, "{\"ok\":true,\"found\":false}") }
+        }
+        let mut j: str = "{\"ok\":true,\"found\":true,\"job_id\":"
+        j = str_concat(j, json_quote(out.info.job_id))
+        j = str_concat(j, ",\"queue\":")
+        j = str_concat(j, json_quote(out.info.queue))
+        j = str_concat(j, ",\"worker\":")
+        j = str_concat(j, json_quote(out.info.worker_id))
+        j = str_concat(j, ",\"attempt\":")
+        j = str_concat(j, i64_to_str(out.info.attempt))
+        j = str_concat(j, ",\"payload\":")
+        j = str_concat(j, json_quote(out.info.payload))
+        j = str_concat(j, "}")
+        return CqlExecResult { broker: out.broker, res: cql_ok(200, j) }
+    }
+
+    if str_eq(op, "ACK") {
+        let jid: str = tok_at(cmd, 1)
+        let ar: res[ConduitBroker, str] = conduit_ack_by_id(b_in, tenant, "", jid)
+        match ar {
+            Ok(nb) => {
+                let j: str = str_concat(str_concat("{\"ok\":true,\"acked\":", json_quote(jid)), "}")
+                return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+            }
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(404, e) },
+        }
+    }
+
+    if str_eq(op, "NACK") {
+        let jid: str = tok_at(cmd, 1)
+        let mut backoff_ms: i64 = 100
+        let mut reason: str = rest_after_keyword(cmd, "REASON")
+        if str_len(reason) == 0 {
+            reason = "worker_nack"
+        }
+        let mut ti: i64 = 2
+        while str_len(tok_at(cmd, ti)) > 0 {
+            let t: str = tok_at(cmd, ti)
+            if str_eq(t, "BACKOFF") {
+                backoff_ms = parse_i64(tok_at(cmd, ti + 1))
+                ti = ti + 2
+            } else {
+                ti = ti + 1
+            }
+        }
+        let nr: res[ConduitBroker, str] = conduit_nack_by_id(b_in, tenant, "", jid, reason, backoff_ms)
+        match nr {
+            Ok(nb) => {
+                let j: str = str_concat(str_concat("{\"ok\":true,\"nacked\":", json_quote(jid)), "}")
+                return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+            }
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(404, e) },
+        }
+    }
+
+    if str_eq(op, "DLQ") {
+        let sub: str = tok_at(cmd, 1)
+        let queue: str = tok_at(cmd, 2)
+        if str_eq(sub, "LIST") {
+            let arr: str = conduit_dlq_list_json(b_in, tenant, queue)
+            let j: str = str_concat(str_concat("{\"ok\":true,\"queue\":", json_quote(queue)), str_concat(",\"dlq\":", str_concat(arr, "}")))
+            return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
+        }
+        if str_eq(sub, "REPLAY") {
+            let jid: str = tok_at(cmd, 3)
+            let rr: res[ConduitBroker, str] = conduit_dlq_replay(b_in, tenant, queue, jid)
+            match rr {
+                Ok(nb) => {
+                    let j: str = str_concat(str_concat("{\"ok\":true,\"replayed\":", json_quote(jid)), "}")
+                    return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+                }
+                Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+            }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected DLQ LIST or DLQ REPLAY") }
+    }
+
+    if str_eq(op, "PUBLISH") {
+        let stream: str = tok_at(cmd, 1)
+        let payload: str = rest_after_tok(cmd, 1)
+        let pr: res[ConduitBroker, str] = conduit_publish(b_in, tenant, stream, payload)
+        match pr {
+            Ok(nb) => {
+                let skey: str = scoped_stream_key(tenant, stream)
+                let off: i64 = nb.stream_offsets.get(skey).unwrap_or(0)
+                let mut j: str = "{\"ok\":true,\"stream\":"
+                j = str_concat(j, json_quote(stream))
+                j = str_concat(j, ",\"offset\":")
+                j = str_concat(j, i64_to_str(off))
+                j = str_concat(j, "}")
+                return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+            }
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+        }
+    }
+
+    if str_eq(op, "SUBSCRIBE") {
+        let stream: str = tok_at(cmd, 1)
+        let mut group: str = "default"
+        let mut limit: i64 = 50
+        let mut ti: i64 = 2
+        while str_len(tok_at(cmd, ti)) > 0 {
+            let t: str = tok_at(cmd, ti)
+            if str_eq(t, "GROUP") {
+                group = tok_at(cmd, ti + 1)
+                ti = ti + 2
+            } else {
+                if str_eq(t, "LIMIT") {
+                    limit = parse_i64(tok_at(cmd, ti + 1))
+                    ti = ti + 2
+                } else {
+                    ti = ti + 1
+                }
+            }
+        }
+        let arr: str = conduit_stream_read_json(b_in, tenant, stream, group, limit)
+        let mut j: str = "{\"ok\":true,\"stream\":"
+        j = str_concat(j, json_quote(stream))
+        j = str_concat(j, ",\"group\":")
+        j = str_concat(j, json_quote(group))
+        j = str_concat(j, ",\"events\":")
+        j = str_concat(j, arr)
+        j = str_concat(j, "}")
+        return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
+    }
+
+    if str_eq(op, "COMMIT") {
+        let stream: str = tok_at(cmd, 1)
+        let mut group: str = "default"
+        let mut offset: i64 = 0
+        let mut ti: i64 = 2
+        while str_len(tok_at(cmd, ti)) > 0 {
+            let t: str = tok_at(cmd, ti)
+            if str_eq(t, "GROUP") {
+                group = tok_at(cmd, ti + 1)
+                ti = ti + 2
+            } else {
+                if str_eq(t, "OFFSET") {
+                    offset = parse_i64(tok_at(cmd, ti + 1))
+                    ti = ti + 2
+                } else {
+                    ti = ti + 1
+                }
+            }
+        }
+        let cr: res[ConduitBroker, str] = conduit_stream_commit(b_in, tenant, stream, group, offset)
+        match cr {
+            Ok(nb) => {
+                let mut j: str = "{\"ok\":true,\"stream\":"
+                j = str_concat(j, json_quote(stream))
+                j = str_concat(j, ",\"group\":")
+                j = str_concat(j, json_quote(group))
+                j = str_concat(j, ",\"offset\":")
+                j = str_concat(j, i64_to_str(offset))
+                j = str_concat(j, "}")
+                return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+            }
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+        }
+    }
+
+    if str_eq(op, "CRON") {
+        let sub: str = tok_at(cmd, 1)
+        if str_eq(sub, "ADD") {
+            let name: str = tok_at(cmd, 2)
+            let mut interval_ms: i64 = 60000
+            let mut queue: str = "default"
+            let payload: str = rest_after_keyword(cmd, "PAYLOAD")
+            let mut ti: i64 = 3
+            while str_len(tok_at(cmd, ti)) > 0 {
+                let t: str = tok_at(cmd, ti)
+                if str_eq(t, "EVERY") {
+                    interval_ms = parse_i64(tok_at(cmd, ti + 1))
+                    ti = ti + 2
+                } else {
+                    if str_eq(t, "QUEUE") {
+                        queue = tok_at(cmd, ti + 1)
+                        ti = ti + 2
+                    } else {
+                        ti = ti + 1
+                    }
+                }
+            }
+            let ar: res[ConduitBroker, str] = conduit_cron_add(b_in, tenant, name, queue, interval_ms, payload)
+            match ar {
+                Ok(nb) => {
+                    let mut j: str = "{\"ok\":true,\"cron\":"
+                    j = str_concat(j, json_quote(name))
+                    j = str_concat(j, ",\"queue\":")
+                    j = str_concat(j, json_quote(queue))
+                    j = str_concat(j, ",\"interval_ms\":")
+                    j = str_concat(j, i64_to_str(interval_ms))
+                    j = str_concat(j, "}")
+                    return CqlExecResult { broker: nb, res: cql_ok(200, j) }
+                }
+                Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+            }
+        }
+        if str_eq(sub, "TICK") {
+            let to: CronTickOutcome = conduit_cron_tick(b_in, tenant)
+            if str_len(to.err) > 0 {
+                return CqlExecResult { broker: to.broker, res: cql_err(500, to.err) }
+            }
+            let j: str = str_concat(str_concat("{\"ok\":true,\"fired\":", i64_to_str(to.fired)), "}")
+            return CqlExecResult { broker: to.broker, res: cql_ok(200, j) }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected CRON ADD or CRON TICK") }
+    }
+
+    return CqlExecResult { broker: b_in, res: cql_err(400, str_concat("unknown command: ", op)) }
+}

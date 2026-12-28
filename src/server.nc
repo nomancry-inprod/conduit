@@ -1,0 +1,262 @@
+mod server
+
+import types
+import merkle
+import engine
+import cql
+
+// Conduit Live HTTP/1.1 TCP Server.
+// Zero external dependencies; validates paths, exposes Prometheus /metrics,
+// REST queue/stream/cron routes, and ConduitQL POST /cmd.
+
+pub struct HttpDispatchResult {
+    broker: ConduitBroker,
+    response: str,
+}
+
+pub fn http_extract_body(raw_req: str) -> str {
+    let n: i64 = str_len(raw_req)
+    let mut i: i64 = 0
+    while i + 3 < n {
+        if str_eq(str_slice(raw_req, i, i + 4), "\r\n\r\n") {
+            return str_slice(raw_req, i + 4, n)
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+pub fn http_resp(status: i64, content_type: str, body: str) -> str {
+    let reason: str = http_status_reason(status)
+    let mut r: str = "HTTP/1.1 "
+    r = str_concat(r, i64_to_str(status))
+    r = str_concat(r, " ")
+    r = str_concat(r, reason)
+    r = str_concat(r, "\r\nContent-Type: ")
+    r = str_concat(r, content_type)
+    r = str_concat(r, "\r\nContent-Length: ")
+    r = str_concat(r, i64_to_str(str_len(body)))
+    r = str_concat(r, "\r\nConnection: close\r\n\r\n")
+    return str_concat(r, body)
+}
+
+pub fn http_json_resp(status: i64, body: str) -> str {
+    return http_resp(status, "application/json", body)
+}
+
+pub fn strip_query_string(path: str) -> str {
+    let q: i64 = find_char(path, "?", 0)
+    if q < 0 {
+        return path
+    }
+    return str_slice(path, 0, q)
+}
+
+pub fn extract_query_param(raw_path: str, key: str, fallback: str) -> str {
+    let q: i64 = find_char(raw_path, "?", 0)
+    if q < 0 {
+        return fallback
+    }
+    let qs: str = str_slice(raw_path, q + 1, str_len(raw_path))
+    let prefix: str = str_concat(key, "=")
+    let mut pos: i64 = 0
+    let total: i64 = str_len(qs)
+    while pos < total {
+        let amp: i64 = find_char(qs, "&", pos)
+        let mut end: i64 = total
+        if amp >= 0 { end = amp }
+        let pair: str = str_slice(qs, pos, end)
+        if str_starts_with(pair, prefix) {
+            return str_slice(pair, str_len(prefix), str_len(pair))
+        }
+        if amp < 0 { return fallback }
+        pos = amp + 1
+    }
+    return fallback
+}
+
+pub fn conduit_http_dispatch(b_in: ConduitBroker, raw_req: str) -> HttpDispatchResult
+    uses [FS.Read, FS.Write, Clock]
+{
+    let method: str = http_parse_method(raw_req)
+    let raw_path: str = http_parse_path(raw_req)
+    if str_contains(raw_path, "..") || str_contains(raw_path, "\\") {
+        return HttpDispatchResult {
+            broker: b_in,
+            response: http_json_resp(400, "{\"ok\":false,\"error\":\"invalid path\"}"),
+        }
+    }
+    let path: str = strip_query_string(raw_path)
+    let tenant: str = extract_query_param(raw_path, "tenant", "default")
+    let body: str = http_extract_body(raw_req)
+
+    if str_eq(path, "/health") {
+        if !str_eq(method, "GET") {
+            return HttpDispatchResult { broker: b_in, response: http_json_resp(405, "{\"ok\":false,\"error\":\"method not allowed\"}") }
+        }
+        return HttpDispatchResult {
+            broker: b_in,
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.1.0\"}"),
+        }
+    }
+
+    if str_eq(path, "/metrics") && str_eq(method, "GET") {
+        let prom: str = conduit_prometheus_metrics(b_in)
+        return HttpDispatchResult {
+            broker: b_in,
+            response: http_resp(200, "text/plain; version=0.0.4", prom),
+        }
+    }
+
+    if str_eq(path, "/stats") && str_eq(method, "GET") {
+        let out: CqlExecResult = conduit_exec_cql(b_in, tenant, "STATS")
+        return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_eq(path, "/verify") && str_eq(method, "GET") {
+        let out: CqlExecResult = conduit_exec_cql(b_in, tenant, "VERIFY")
+        return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_eq(path, "/compact") && str_eq(method, "POST") {
+        let out: CqlExecResult = conduit_exec_cql(b_in, tenant, "COMPACT")
+        return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_eq(path, "/cmd") && str_eq(method, "POST") {
+        let out: CqlExecResult = conduit_exec_cql(b_in, tenant, body)
+        return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_eq(path, "/cron/tick") && str_eq(method, "POST") {
+        let out: CqlExecResult = conduit_exec_cql(b_in, tenant, "CRON TICK")
+        return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
+    if str_starts_with(path, "/queues/") {
+        let rest: str = str_slice(path, 8, str_len(path))
+        let slash: i64 = find_char(rest, "/", 0)
+        if slash <= 0 {
+            return HttpDispatchResult { broker: b_in, response: http_json_resp(400, "{\"ok\":false,\"error\":\"invalid queue route\"}") }
+        }
+        let queue: str = str_slice(rest, 0, slash)
+        let action: str = str_slice(rest, slash + 1, str_len(rest))
+
+        if str_eq(action, "enqueue") && str_eq(method, "POST") {
+            let delay_ms: i64 = parse_i64(extract_query_param(raw_path, "delay_ms", "0"))
+            let retries: i64 = parse_i64(extract_query_param(raw_path, "retries", "3"))
+            let idem: str = extract_query_param(raw_path, "idem", "")
+            let enq: EnqueueOutcome = conduit_enqueue(b_in, tenant, queue, body, delay_ms, retries, idem)
+            if str_len(enq.err) > 0 {
+                return HttpDispatchResult { broker: enq.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(enq.err)), "}")) }
+            }
+            let mut j: str = "{\"ok\":true,\"job_id\":"
+            j = str_concat(j, json_quote(enq.job_id))
+            j = str_concat(j, ",\"deduplicated\":")
+            j = str_concat(j, json_encode_bool(enq.deduplicated))
+            j = str_concat(j, "}")
+            return HttpDispatchResult { broker: enq.broker, response: http_json_resp(200, j) }
+        }
+
+        if str_eq(action, "lease") && str_eq(method, "POST") {
+            let worker: str = extract_query_param(raw_path, "worker", "http_worker")
+            let ttl_ms: i64 = parse_i64(extract_query_param(raw_path, "ttl_ms", "30000"))
+            let cmd: str = str_concat(str_concat(str_concat("LEASE ", queue), str_concat(" WORKER ", worker)), str_concat(" TTL ", i64_to_str(ttl_ms)))
+            let out: CqlExecResult = conduit_exec_cql(b_in, tenant, cmd)
+            return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+        }
+
+        if str_eq(action, "dlq") && str_eq(method, "GET") {
+            let out: CqlExecResult = conduit_exec_cql(b_in, tenant, str_concat("DLQ LIST ", queue))
+            return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+        }
+
+        if str_starts_with(action, "ack/") && str_eq(method, "POST") {
+            let jid: str = str_slice(action, 4, str_len(action))
+            let ar: res[ConduitBroker, str] = conduit_ack_by_id(b_in, tenant, queue, jid)
+            match ar {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"acked\":", json_quote(jid)), "}")) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(404, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
+        if str_starts_with(action, "nack/") && str_eq(method, "POST") {
+            let jid: str = str_slice(action, 5, str_len(action))
+            let backoff: i64 = parse_i64(extract_query_param(raw_path, "backoff_ms", "100"))
+            let reason: str = extract_query_param(raw_path, "reason", "http_nack")
+            let nr: res[ConduitBroker, str] = conduit_nack_by_id(b_in, tenant, queue, jid, reason, backoff)
+            match nr {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"nacked\":", json_quote(jid)), "}")) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(404, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+    }
+
+    if str_starts_with(path, "/streams/") {
+        let rest: str = str_slice(path, 9, str_len(path))
+        let slash: i64 = find_char(rest, "/", 0)
+        if slash <= 0 {
+            return HttpDispatchResult { broker: b_in, response: http_json_resp(400, "{\"ok\":false,\"error\":\"invalid stream route\"}") }
+        }
+        let stream: str = str_slice(rest, 0, slash)
+        let action: str = str_slice(rest, slash + 1, str_len(rest))
+
+        if str_eq(action, "publish") && str_eq(method, "POST") {
+            let pr: res[ConduitBroker, str] = conduit_publish(b_in, tenant, stream, body)
+            match pr {
+                Ok(nb) => {
+                    let off: i64 = nb.stream_offsets.get(scoped_stream_key(tenant, stream)).unwrap_or(0)
+                    let j: str = str_concat(str_concat("{\"ok\":true,\"stream\":", json_quote(stream)), str_concat(",\"offset\":", str_concat(i64_to_str(off), "}")))
+                    return HttpDispatchResult { broker: nb, response: http_json_resp(200, j) }
+                }
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
+        if str_eq(action, "read") && str_eq(method, "GET") {
+            let group: str = extract_query_param(raw_path, "group", "default")
+            let limit: i64 = parse_i64(extract_query_param(raw_path, "limit", "50"))
+            let arr: str = conduit_stream_read_json(b_in, tenant, stream, group, limit)
+            let j: str = str_concat(str_concat("{\"ok\":true,\"stream\":", json_quote(stream)), str_concat(",\"events\":", str_concat(arr, "}")))
+            return HttpDispatchResult { broker: b_in, response: http_json_resp(200, j) }
+        }
+    }
+
+    return HttpDispatchResult {
+        broker: b_in,
+        response: http_json_resp(404, "{\"ok\":false,\"error\":\"route not found\"}"),
+    }
+}
+
+pub fn conduit_serve(b_in: ConduitBroker, host: str, port: i64, max_reqs: i64, timeout_ms: i64) -> res[i64, str]
+    uses [IO, FS.Read, FS.Write, Clock, Net.Listen]
+{
+    let mut b: ConduitBroker = b_in
+    let listen_fd: i64 = tcp_listen_addr(host, port)
+    if listen_fd < 0 {
+        return Err("failed to bind TCP listener")
+    }
+    let bound_port: i64 = tcp_listen_port(listen_fd)
+    print(str_concat(str_concat("Conduit HTTP/1.1 listening on http://", host), str_concat(":", i64_to_str(bound_port))))
+    let mut served: i64 = 0
+    let mut running: bool = true
+    while running {
+        let cli_fd: i64 = tcp_accept_timeout(listen_fd, timeout_ms)
+        if cli_fd >= 0 {
+            let _rc: i64 = http_set_sock_timeouts(cli_fd, timeout_ms, timeout_ms)
+            let raw_req: str = reactor_recv_nb(cli_fd, 65536)
+            if str_len(raw_req) > 0 {
+                let disp: HttpDispatchResult = conduit_http_dispatch(b, raw_req)
+                b = disp.broker
+                let _wr: res[i64, str] = tcp_write_all_timeout(cli_fd, disp.response, timeout_ms)
+                served = served + 1
+            }
+            tcp_close(cli_fd)
+        }
+        if max_reqs > 0 && served >= max_reqs {
+            running = false
+        }
+    }
+    tcp_close(listen_fd)
+    return Ok(served)
+}

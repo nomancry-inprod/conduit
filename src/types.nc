@@ -1,0 +1,122 @@
+mod types
+
+// Core data types and compile-time linear delivery lease for Conduit.
+//
+// `DeliveryLease` is a compile-time `linear struct`: every leased job MUST
+// be consumed by `conduit_ack`, `conduit_nack`, or `conduit_dead_letter`.
+// Forgetting to acknowledge a job or double-acking a moved lease is rejected
+// statically by `nc check`.
+
+pub linear struct DeliveryLease {
+    token: str,
+}
+
+pub struct LogFrame {
+    seq: i64,
+    ts_ms: i64,
+    op: str,
+    tenant: str,
+    queue: str,
+    item_id: str,
+    payload: str,
+    meta: str,
+    prev_hex: str,
+    leaf_hex: str,
+    end_pos: i64,
+}
+
+pub struct LogDecodeResult {
+    ok: bool,
+    frame: LogFrame,
+}
+
+pub struct BrokerStats {
+    seq: i64,
+    ready_jobs: i64,
+    leased_jobs: i64,
+    done_jobs: i64,
+    dlq_jobs: i64,
+    stream_events: i64,
+    cron_jobs: i64,
+    wal_frames: i64,
+    merkle_root: str,
+    torn_tail_repaired: bool,
+}
+
+pub struct VerifyResult {
+    ok: bool,
+    checked_frames: i64,
+    merkle_root: str,
+    err: str,
+}
+
+pub struct CmdResult {
+    ok: bool,
+    status: i64,
+    body_json: str,
+    err: str,
+}
+
+pub struct LeaseInfo {
+    found: bool,
+    job_id: str,
+    queue: str,
+    worker_id: str,
+    attempt: i64,
+    payload: str,
+}
+
+pub struct EnqueueOutcome {
+    broker: ConduitBroker,
+    job_id: str,
+    deduplicated: bool,
+    err: str,
+}
+
+pub struct LeaseOutcome {
+    broker: ConduitBroker,
+    info: LeaseInfo,
+}
+
+pub struct ConduitBroker {
+    dir: str,
+    wal_path: str,
+    snap_path: str,
+    base_seq: i64,
+    base_root: str,
+    seq: i64,
+    last_leaf: str,
+    leaves_nl: str,
+
+    // Work queues: scoped_job_id -> serialized job record
+    jobs: map[str, str],
+    job_ids_nl: str,
+
+    // Idempotency keys: tenant::queue::idem_key -> job_id
+    idem_index: map[str, str],
+    idem_keys_nl: str,
+
+    // Pub/Sub streams
+    stream_offsets: map[str, i64],
+    stream_names_nl: str,
+    stream_events: map[str, str],
+    group_offsets: map[str, i64],
+    group_keys_nl: str,
+
+    // Persistent Cron schedules
+    cron_jobs: map[str, str],
+    cron_names_nl: str,
+
+    // Counters for Prometheus /metrics
+    enqueued_total: i64,
+    acked_total: i64,
+    nacked_total: i64,
+    dlq_total: i64,
+    published_total: i64,
+    cron_fired_total: i64,
+
+    // Crash recovery state
+    torn_tail: bool,
+    wal_valid_len: i64,
+    next_job_num: i64,
+}
