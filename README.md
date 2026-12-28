@@ -1,6 +1,6 @@
 # Conduit
 
-**Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
+**Version `0.5.0`** · **Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
 
 ![Conduit Architecture](assets/architecture.svg)
 
@@ -52,8 +52,10 @@ nc build --release src/main.nc -o conduit
 ./conduit compact --dir ./my_broker
 ./conduit metrics --dir ./my_broker
 
-# Start live HTTP/1.1 REST + /metrics server with constant-time Bearer Auth
-./conduit serve --dir ./my_broker --port 7433 --auth-token "your-secret-token"
+# Start live HTTP/1.1 REST + Web Console + /metrics server with constant-time Bearer Auth
+./conduit serve --dir ./my_broker --host 127.0.0.1 --port 7433 --auth-token "your-secret-token" --node-id node-1 --peers "node-2,node-3"
+# Global tenant flag for CLI commands (default: "default"): --tenant <id>
+# Additional serve flag: --max-reqs <n> (default: 0 = unlimited)
 ```
 
 ## Typed Client SDK, AEAD & Linear Lease API (Embedded `.nc`)
@@ -85,7 +87,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | :--- | :--- |
 | **Work Queues & DAGs** | `ENQUEUE <queue> [PRIORITY <0-9>] [DELAY <ms>] [RETRIES <n>] [IDEM <key>] [DEPENDS_ON <id1,id2>] PAYLOAD <data>`, `DAG STATUS <queue> <job_id>`, `LEASE <queue> WORKER <id> [TTL <ms>]`, `EXTEND <queue> <job_id> WORKER <id> TTL <ms>`, `RATE LIMIT <queue> <per_sec>`, `ACK <job_id>`, `NACK <job_id> [BACKOFF <ms>] [REASON <text>]` |
 | **Dead-Letter Queue** | `DLQ LIST <queue>`, `DLQ REPLAY <queue> <job_id>`, `DLQ REPLAY <queue> ALL [LIMIT <n>]` |
-| **Pub/Sub Streams** | `PUBLISH <stream> <payload>`, `SUBSCRIBE <stream> GROUP <group> [LIMIT <n>]`, `COMMIT <stream> GROUP <group> OFFSET <n>`, `STREAM RETENTION <stream> <max_events>` |
+| **Pub/Sub Streams** | `PUBLISH <stream> <payload>`, `SUBSCRIBE <stream> GROUP <group> [LIMIT <n>]`, `COMMIT <stream> GROUP <group> OFFSET <n>` |
 | **Cron Scheduler** | `CRON ADD <name> EVERY <ms> QUEUE <queue> PAYLOAD <data>`, `CRON TICK` |
 | **Cluster, Replication & Ops** | `CLUSTER STATUS`, `REPLICATE FROM <seq>`, `VERIFY`, `PROOF <seq>`, `COMPACT`, `STATS` |
 
@@ -93,7 +95,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 
 | Method & Route | Description |
 | :--- | :--- |
-| `GET /`, `GET /ui` | Built-in zero-dependency live Web Console (stats, cluster, Merkle, ConduitQL runner) |
+| `GET /`, `GET /ui` | Built-in zero-dependency live Web Console (stats, cluster, Merkle, ConduitQL runner; always open) |
 | `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.5.0"}`, always open) |
 | `GET /metrics` | Prometheus text exposition metrics (`conduit_jobs_ready`, `conduit_wal_seq`, etc.) |
 | `GET /stats` | Live queue, stream, cron & Merkle root statistics |
@@ -118,9 +120,6 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `POST /streams/<s>/publish` | Append event to stream |
 | `GET /streams/<s>/read` | Read stream events for consumer group (`?group=<name>&limit=50`) |
 | `POST /cron/tick` | Fire all due cron schedules |
-| `POST /sweep` | Durably transition all TTL-expired ready jobs to `expired` |
-| `POST /queues/<q>/pause`, `/resume` | Durably pause (`503` on lease) or resume queue dispatch |
-| `POST /queues/<q>/schema?required=f1,f2` | Enforce required JSON payload fields on enqueue |
 
 ## Architecture & Module Map
 
@@ -137,6 +136,10 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server, constant-time Bearer Auth, `/replicate`, `/metrics` |
 | `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 24-suite test harness |
+
+## Contributors & AI Agents
+
+See [`AGENTS.md`](AGENTS.md) for capability boundaries, architectural invariants, versioning rules (`MAJOR.FEATURE.HOTFIX`), verification commands, and PR workflow.
 
 ## License
 
