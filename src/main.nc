@@ -14,12 +14,13 @@ import cluster
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.8.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v0.9.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
     print("  stats   --dir <path>                       Show live queue, stream & Merkle stats")
     print("  verify  --dir <path>                       Cryptographically verify WAL on disk")
+    print("  export  --dir <path> [--tenant <id>]       Export deterministic JSON snapshot")
     print("  compact --dir <path>                       Compact WAL into an atomic snapshot")
     print("  metrics --dir <path>                       Print Prometheus exposition metrics")
     print("  bench   --dir <path> [--n 300]             Run durable enqueue + lease + ack benchmark")
@@ -136,10 +137,11 @@ pub fn main() -> i64
         }
     }
 
-    if str_eq(cmd, "stats") || str_eq(cmd, "verify") || str_eq(cmd, "compact") {
+    if str_eq(cmd, "stats") || str_eq(cmd, "verify") || str_eq(cmd, "compact") || str_eq(cmd, "export") {
         let mut q: str = "STATS"
         if str_eq(cmd, "verify") { q = "VERIFY" }
         if str_eq(cmd, "compact") { q = "COMPACT" }
+        if str_eq(cmd, "export") { q = "EXPORT" }
         let opened: res[ConduitBroker, str] = conduit_open(dir)
         match opened {
             Ok(b) => {
@@ -1178,7 +1180,7 @@ pub fn test_v07_http_tenant_quota_and_429_backpressure()
 
     let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = hr.broker
-    assert(str_contains(hr.response, "\"version\":\"0.8.0\""))
+    assert(str_contains(hr.response, "\"version\":\"0.9.0\""))
 
     let qr: HttpDispatchResult = conduit_http_dispatch(b, "POST /tenant/quota?tenant=shop&max_ready=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = qr.broker
@@ -1310,7 +1312,7 @@ pub fn test_v08_http_alerts_lag_and_metrics()
 
     let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = hr.broker
-    assert(str_contains(hr.response, "\"version\":\"0.8.0\""))
+    assert(str_contains(hr.response, "\"version\":\"0.9.0\""))
 
     let ar: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/alert?tenant=ops&stream=dlq_feed HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = ar.broker
@@ -1330,4 +1332,67 @@ pub fn test_v08_http_alerts_lag_and_metrics()
     let met: HttpDispatchResult = conduit_http_dispatch(b, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = met.broker
     assert(str_contains(met.response, "conduit_dlq_alerts_total 0"))
+}
+
+pub fn test_cluster_vote_quorum_promotion_http()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_cvote_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_with_cluster(conduit_open(dir).unwrap_or(conduit_empty_broker(dir)), "n1", "n2")
+
+    let e1: HttpDispatchResult = conduit_http_dispatch(b, "POST /cluster/election HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = e1.broker
+    assert(str_contains(e1.response, "\"role\":\"candidate\""))
+    assert(str_contains(e1.response, "\"quorum\":2"))
+
+    let v1: HttpDispatchResult = conduit_http_dispatch(b, "POST /cluster/vote?voter=n2&term=1&granted=true HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = v1.broker
+    assert(str_contains(v1.response, "200 OK"))
+    assert(str_contains(v1.response, "\"role\":\"leader\""))
+    assert(str_contains(v1.response, "\"leader_id\":\"n1\""))
+    assert(b.cluster.fencing_token > 0)
+}
+
+pub fn test_tenant_export_json_and_merkle_root()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_export_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    b = conduit_set_tenant_quota(b, "acme", 5).unwrap_or(b)
+    let e1: EnqueueOutcome = conduit_enqueue_priority(b, "acme", "orders", "pay_1", 9, 0, 3, "")
+    b = e1.broker
+    b = conduit_publish(b, "acme", "audit", "ev_1").unwrap_or(b)
+    let e2: EnqueueOutcome = conduit_enqueue(b, "other", "orders", "secret_other", 0, 3, "")
+    b = e2.broker
+
+    let exp: str = conduit_export_json(b, "acme")
+    assert(str_contains(exp, "\"tenant\":\"acme\""))
+    assert(str_contains(exp, "\"max_ready_quota\":5"))
+    assert(str_contains(exp, "pay_1"))
+    assert(str_contains(exp, "\"stream\":\"audit\""))
+    assert(!str_contains(exp, "secret_other"))
+    assert(str_contains(exp, conduit_merkle_current_root(b)))
+}
+
+pub fn test_v09_http_export_and_cluster_vote_routes()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_v09http_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = hr.broker
+    assert(str_contains(hr.response, "\"version\":\"0.9.0\""))
+
+    let eq: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/tasks/enqueue?tenant=ops HTTP/1.1\r\nHost: localhost\r\n\r\nhello_v09")
+    b = eq.broker
+    let ex: HttpDispatchResult = conduit_http_dispatch(b, "GET /export?tenant=ops HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = ex.broker
+    assert(str_contains(ex.response, "200 OK"))
+    assert(str_contains(ex.response, "hello_v09"))
+
+    let cql_ex: CqlExecResult = conduit_exec_cql(b, "ops", "EXPORT")
+    assert(cql_ex.res.ok)
+    assert(str_contains(cql_ex.res.body_json, "hello_v09"))
 }

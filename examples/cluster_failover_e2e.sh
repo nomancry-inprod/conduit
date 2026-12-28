@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Live Multi-Node Cluster Replication & Failover E2E Harness: Conduit v0.8.0
+# Live Multi-Node Cluster Replication & Failover E2E Harness: Conduit v0.9.0
 # Usage: bash examples/cluster_failover_e2e.sh <path-to-conduit-bin>
 
 CONDUIT_BIN="${1:?usage: $0 <conduit-bin>}"
@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/6] Starting 2-node Conduit v0.8.0 cluster (node-1:$P1, node-2:$P2) ==="
+echo "=== [1/6] Starting 2-node Conduit v0.9.0 cluster (node-1:$P1, node-2:$P2) ==="
 "$CONDUIT_BIN" init --dir "$N1_DIR" >/dev/null
 "$CONDUIT_BIN" init --dir "$N2_DIR" >/dev/null
 
@@ -45,6 +45,9 @@ echo "$E1" | grep -q '"term":1'
 V1="$(curl -fsS -X POST -H "Authorization: Bearer $AUTH_TOKEN" "http://127.0.0.1:$P2/cluster/election?candidate=node-1&term=1&last_seq=0")"
 echo "node-2 vote reply for node-1: $V1"
 echo "$V1" | grep -q '"granted":true'
+P1_LEAD="$(curl -fsS -X POST -H "Authorization: Bearer $AUTH_TOKEN" "http://127.0.0.1:$P1/cluster/vote?voter=node-2&term=1&granted=true")"
+echo "node-1 promoted: $P1_LEAD"
+echo "$P1_LEAD" | grep -q '"role":"leader"'
 
 curl -fsS -X POST -H "Authorization: Bearer $AUTH_TOKEN" \
     "http://127.0.0.1:$P1/queues/payments/alert?tenant=prod&stream=dlq_alerts" >/dev/null
@@ -93,5 +96,10 @@ echo "node-2 election: $E2"
 V2="$(curl -fsS -X POST -H "Authorization: Bearer $AUTH_TOKEN" "http://127.0.0.1:$P1/cluster/election?candidate=node-2&term=2&last_seq=5")"
 echo "node-1 vote reply for node-2 (term 2): $V2"
 echo "$V2" | grep -q '"granted":true'
+P2_LEAD="$(curl -fsS -X POST -H "Authorization: Bearer $AUTH_TOKEN" "http://127.0.0.1:$P2/cluster/vote?voter=node-1&term=2&granted=true")"
+echo "node-2 promoted: $P2_LEAD"
+echo "$P2_LEAD" | grep -q '"role":"leader"'
+EXP2="$(curl -fsS -H "Authorization: Bearer $AUTH_TOKEN" "http://127.0.0.1:$P2/export?tenant=prod")"
+echo "$EXP2" | grep -q '"stream":"dlq_alerts"'
 
-echo "=== E2E PASS: Live 2-Node Conduit v0.8.0 Replication, DLQ Alerts & Failover Verified! ==="
+echo "=== E2E PASS: Live 2-Node Conduit v0.9.0 Replication, DLQ Alerts & Failover Verified! ==="

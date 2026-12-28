@@ -375,3 +375,7 @@ pub fn client_set_dlq_alert(c: ConduitClient, queue: str, alert_stream: str) -> 
 pub fn client_stream_lag(c: ConduitClient, stream: str, group: str) -> str {
     return conduit_stream_lag_json(c.broker, c.tenant, stream, group)
 }
+
+pub fn client_export_json(c: ConduitClient) -> str {
+    return conduit_export_json(c.broker, c.tenant)
+}

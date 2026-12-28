@@ -1,6 +1,6 @@
 # Conduit
 
-**Version `0.8.0`** · **Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
+**Version `0.9.0`** · **Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
 
 ![Conduit Architecture](assets/architecture.svg)
 
@@ -20,21 +20,22 @@ Conduit completes the core Nomancry production infrastructure triad alongside **
 - **Durable Workflow DAGs (`DEPENDS_ON`)**: Declare parent-child job dependencies (`DEPENDS_ON job_1,job_2`) persisted across WAL replay and snapshot compaction (`JDEP`); downstream tasks stay gated until every parent is `done` and expose live dependency/DLQ status (`DAG STATUS` / `GET /queues/<q>/dag/<id>`).
 - **Built-In Live Web Console (`GET /` & `GET /ui`)**: Zero-dependency dark-mode observability dashboard served directly from the native binary with auto-refreshing queue/cluster/Merkle telemetry, interactive ConduitQL runner, and Bearer token support.
 - **Job TTL Auto-Expiry, Queue Pause/Resume, Schema Contracts & Stream Retention**: Expire stale jobs (`EXPIRES_IN <ms>`, `SWEEP` / `POST /sweep`), durably pause/resume queues (`PAUSE`/`RESUME` returning HTTP `503`), enforce JSON payload contracts per queue (`SCHEMA SET <q> REQUIRED <f1,f2>`), and cap stream storage (`STREAM RETENTION <s> <max>`).
+- **Quorum Vote Promotion & Deterministic Tenant Export (`POST /cluster/vote`, `EXPORT`, `GET /export`)**: Candidates record peer votes over live HTTP/1.1 to promote to `leader` with monotonically increasing fencing tokens, and export tenant-scoped deterministic JSON snapshots bound to the live BLAKE2b-256 `merkle_root`.
 - **Durable Dead-Letter Alert Rules (`ALERT SET`/`LIST`, `POST /queues/<q>/alert`, `GET /alerts`)**: Automatically publish structured JSON alert events (`dlq_alert`) to a durable alert stream whenever a job transitions to `dlq` (via exhausted retries or `conduit_dead_letter`), persisted across WAL (`ALRT`) and snapshots (`ALRT`) with `conduit_dlq_alerts_total` telemetry — zero outbound `Net.Http` capability required.
 - **Stream Consumer Group Lag & Live Cluster Failover E2E (`LAG`, `GET /streams/<s>/lag`, `examples/cluster_failover_e2e.sh`)**: Inspect real-time consumer lag (`latest_offset - committed_offset`) per group and reproduce live 2-node replication, `409 Conflict` tamper rejection, identical BLAKE2b-256 Merkle roots, and Raft-lite term-2 failover.
 - **Per-Tenant Quotas & Backpressure (`QUOTA SET`/`GET`, `POST/GET /tenant/quota`)**: Enforce durable max-ready job caps per tenant (`TQUOTA` WAL / `TQUO` snapshots) across single and atomic batch enqueues with HTTP `429 Too Many Requests` backpressure and `conduit_quota_rejected_total` Prometheus telemetry (while preserving idempotent duplicate retries).
 - **Live Strata ↔ Conduit End-to-End Integration (`examples/strata_conduit_e2e.sh`)**: Reproducible end-to-end harness pairing real `strata` and `conduit` native binaries over live HTTP/1.1 Bearer Auth, schema validation, tenant quotas, priority leasing, progress checkpoints, audit streams, and dual BLAKE2b-256 Merkle WAL verification.
 - **Atomic Batch Enqueue, Worker Progress Checkpoints & Cancel/Purge**: Pre-validated all-or-nothing batch enqueue (`POST /queues/<q>/enqueue_batch`), durable worker progress checkpoints (`PROGRESS` / `GET /queues/<q>/job/<id>`, `JPRO` snapshots), single-job cancellation (`CANCEL`), and queue purge (`PURGE`).
-- **1.31 MB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server + Web Console, constant-time Bearer Auth (`--auth-token`), and Prometheus `/metrics`.
+- **1.34 MB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server + Web Console, constant-time Bearer Auth (`--auth-token`), and Prometheus `/metrics`.
 
 ## Quick Start
 
 ```bash
-# Type-check, verify capability policy, and run the 34-suite test harness
+# Type-check, verify capability policy, and run the 37-suite test harness
 nc check --manifest nc.toml
 nc test src/main.nc
 
-# Build native release binary (1.31 MB)
+# Build native release binary (1.34 MB)
 nc build --release src/main.nc -o conduit
 
 # Work Queue + Idempotency + Lease + Ack
@@ -44,7 +45,7 @@ nc build --release src/main.nc -o conduit
 ./conduit exec --dir ./my_broker --q 'ACK job_1'
 
 # Pub/Sub Streams + Consumer Groups
-./conduit exec --dir ./my_broker --q 'PUBLISH events {"kind":"deploy","ver":"0.8.0"}'
+./conduit exec --dir ./my_broker --q 'PUBLISH events {"kind":"deploy","ver":"0.9.0"}'
 ./conduit exec --dir ./my_broker --q 'SUBSCRIBE events GROUP analytics LIMIT 10'
 ./conduit exec --dir ./my_broker --q 'COMMIT events GROUP analytics OFFSET 1'
 
@@ -101,7 +102,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | Method & Route | Description |
 | :--- | :--- |
 | `GET /`, `GET /ui` | Built-in zero-dependency live Web Console (stats, cluster, Merkle, ConduitQL runner; always open) |
-| `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.8.0"}`, always open) |
+| `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.9.0"}`, always open) |
 | `GET /metrics` | Prometheus text exposition metrics (`conduit_jobs_ready`, `conduit_wal_seq`, etc.) |
 | `GET /stats` | Live queue, stream, cron & Merkle root statistics |
 | `GET /verify` | Full on-disk BLAKE2b-256 WAL hash-chain verification |
@@ -114,6 +115,8 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `GET /streams/<s>/lag` | Inspect consumer group lag (`latest_offset`, `committed_offset`, `lag`) |
 | `GET /cluster/status` | Live Raft-lite node role, term, leader, quorum, commit_seq & fencing token |
 | `POST /cluster/election` | Start election or process vote request (`?candidate=<id>&term=<n>&last_seq=<n>`) |
+| `POST /cluster/vote` | Record a peer vote and promote candidate to `leader` with fencing token when quorum is met (`?voter=<id>&term=<n>&granted=true`) |
+| `GET /export` | Export deterministic tenant-scoped JSON snapshot with live `merkle_root` (`?tenant=<id>`) |
 | `POST /cluster/stepdown` | Step down leader gracefully (`?term=<n>&leader=<id>`) |
 | `POST /cluster/ack` | Record follower WAL ack and advance quorum commit (`?peer=<id>&seq=<n>`) |
 | `POST /queues/<q>/enqueue` | Enqueue job (`?priority=5&delay_ms=0&retries=3&idem=<key>&depends_on=job_1,job_2&tenant=<id>`) |
@@ -143,7 +146,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `src/client.nc` | `[FS.Read, FS.Write, Clock]` | Typed `ConduitClient` SDK and `client_outbox_relay` for Strata integration |
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server, constant-time Bearer Auth, `/replicate`, `/metrics` |
-| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 34-suite test harness |
+| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 37-suite test harness |
 
 ## Contributors & AI Agents
 

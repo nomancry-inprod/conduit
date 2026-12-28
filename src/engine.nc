@@ -1701,6 +1701,89 @@ pub fn conduit_stream_lag_json(b: ConduitBroker, tenant: str, stream: str, group
     return j
 }
 
+pub fn conduit_export_json(b: ConduitBroker, tenant: str) -> str {
+    let t: str = norm_tenant(tenant)
+    let prefix: str = str_concat(t, "::")
+    let plen: i64 = str_len(prefix)
+    let root: str = conduit_merkle_current_root(b)
+    let max_ready: i64 = b.tenant_quotas.get(t).unwrap_or(0)
+
+    let mut jobs_arr: str = "["
+    let mut j_first: bool = true
+    let jn: i64 = nl_count(b.job_ids_nl)
+    let mut i: i64 = 0
+    while i < jn {
+        let jkey: str = nl_at(b.job_ids_nl, i)
+        if str_starts_with(jkey, prefix) {
+            let rec_opt: opt[str] = b.jobs.get(jkey)
+            match rec_opt {
+                Some(rec) => {
+                    let rest: str = str_slice(jkey, plen, str_len(jkey))
+                    let sep: i64 = find_char(rest, "::", 0)
+                    let mut q: str = ""
+                    let mut jid: str = rest
+                    if sep >= 0 {
+                        q = str_slice(rest, 0, sep)
+                        jid = str_slice(rest, sep + 2, str_len(rest))
+                    }
+                    if !j_first { jobs_arr = str_concat(jobs_arr, ",") }
+                    j_first = false
+                    jobs_arr = str_concat(jobs_arr, "{\"queue\":")
+                    jobs_arr = str_concat(jobs_arr, json_quote(q))
+                    jobs_arr = str_concat(jobs_arr, ",\"job_id\":")
+                    jobs_arr = str_concat(jobs_arr, json_quote(jid))
+                    jobs_arr = str_concat(jobs_arr, ",\"state\":")
+                    jobs_arr = str_concat(jobs_arr, json_quote(job_field_state(rec)))
+                    jobs_arr = str_concat(jobs_arr, ",\"priority\":")
+                    jobs_arr = str_concat(jobs_arr, i64_to_str(b.job_priorities.get(jkey).unwrap_or(5)))
+                    jobs_arr = str_concat(jobs_arr, ",\"payload\":")
+                    jobs_arr = str_concat(jobs_arr, json_quote(job_field_payload(rec)))
+                    jobs_arr = str_concat(jobs_arr, "}")
+                }
+                None => {}
+            }
+        }
+        i = i + 1
+    }
+    jobs_arr = str_concat(jobs_arr, "]")
+
+    let mut streams_arr: str = "["
+    let mut s_first: bool = true
+    let sn: i64 = nl_count(b.stream_names_nl)
+    let mut si: i64 = 0
+    while si < sn {
+        let skey: str = nl_at(b.stream_names_nl, si)
+        if str_starts_with(skey, prefix) {
+            let sname: str = str_slice(skey, plen, str_len(skey))
+            let soff: i64 = b.stream_offsets.get(skey).unwrap_or(0)
+            if !s_first { streams_arr = str_concat(streams_arr, ",") }
+            s_first = false
+            streams_arr = str_concat(streams_arr, "{\"stream\":")
+            streams_arr = str_concat(streams_arr, json_quote(sname))
+            streams_arr = str_concat(streams_arr, ",\"offset\":")
+            streams_arr = str_concat(streams_arr, i64_to_str(soff))
+            streams_arr = str_concat(streams_arr, "}")
+        }
+        si = si + 1
+    }
+    streams_arr = str_concat(streams_arr, "]")
+
+    let mut j: str = "{\"ok\":true,\"version\":\"0.9.0\",\"tenant\":"
+    j = str_concat(j, json_quote(t))
+    j = str_concat(j, ",\"seq\":")
+    j = str_concat(j, i64_to_str(b.seq))
+    j = str_concat(j, ",\"merkle_root\":")
+    j = str_concat(j, json_quote(root))
+    j = str_concat(j, ",\"max_ready_quota\":")
+    j = str_concat(j, i64_to_str(max_ready))
+    j = str_concat(j, ",\"jobs\":")
+    j = str_concat(j, jobs_arr)
+    j = str_concat(j, ",\"streams\":")
+    j = str_concat(j, streams_arr)
+    j = str_concat(j, "}")
+    return j
+}
+
 pub fn conduit_cancel_job(
     b_in: ConduitBroker,
     tenant: str,
