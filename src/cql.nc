@@ -226,7 +226,9 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         }
         let enq: EnqueueOutcome = conduit_enqueue_full(b_in, tenant, queue, payload, priority, delay_ms, max_retries, idem_key, deps_csv, expires_in_ms)
         if str_len(enq.err) > 0 {
-            return CqlExecResult { broker: enq.broker, res: cql_err(400, enq.err) }
+            let mut st_code: i64 = 400
+            if str_contains(enq.err, "quota") { st_code = 429 }
+            return CqlExecResult { broker: enq.broker, res: cql_err(st_code, enq.err) }
         }
         let mut j: str = "{\"ok\":true,\"job_id\":"
         j = str_concat(j, json_quote(enq.job_id))
@@ -688,6 +690,22 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
             return CqlExecResult { broker: b_in, res: cql_ok(200, j) }
         }
         return CqlExecResult { broker: b_in, res: cql_err(400, "expected DAG STATUS <queue> <job_id>") }
+    }
+
+    if str_eq(op, "QUOTA") {
+        let sub: str = tok_at(cmd, 1)
+        if str_eq(sub, "SET") {
+            let lim: i64 = parse_i64(tok_at(cmd, 2))
+            let qr: res[ConduitBroker, str] = conduit_set_tenant_quota(b_in, tenant, lim)
+            match qr {
+                Ok(nb) => return CqlExecResult { broker: nb, res: cql_ok(200, conduit_tenant_quota_json(nb, tenant)) },
+                Err(e) => return CqlExecResult { broker: b_in, res: cql_err(400, e) },
+            }
+        }
+        if str_eq(sub, "GET") {
+            return CqlExecResult { broker: b_in, res: cql_ok(200, conduit_tenant_quota_json(b_in, tenant)) }
+        }
+        return CqlExecResult { broker: b_in, res: cql_err(400, "expected QUOTA SET <max_ready> or QUOTA GET") }
     }
 
     if str_eq(op, "CLUSTER") {

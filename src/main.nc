@@ -14,7 +14,7 @@ import cluster
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.6.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v0.7.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
@@ -1119,4 +1119,137 @@ pub fn test_v06_http_batch_progress_cancel_purge_routes()
     let pur: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/etl/purge HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = pur.broker
     assert(str_contains(pur.response, "\"purged\":1"))
+}
+
+pub fn test_tenant_quota_backpressure_and_batch_limit()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_quota_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    // Set tenant "acme" max_ready = 2 and persist through compaction + reopen
+    b = conduit_set_tenant_quota(b, "acme", 2).unwrap_or(b)
+    b = conduit_compact(b).unwrap_or(b)
+    b = conduit_open(dir).unwrap_or(b)
+
+    let e1: EnqueueOutcome = conduit_enqueue(b, "acme", "orders", "p1", 0, 3, "k1")
+    b = e1.broker
+    assert(str_len(e1.err) == 0)
+
+    let e2: EnqueueOutcome = conduit_enqueue(b, "acme", "billing", "p2", 0, 3, "k2")
+    b = e2.broker
+    assert(str_len(e2.err) == 0)
+
+    // Third ready job across any queue for "acme" is rejected by quota
+    let e3: EnqueueOutcome = conduit_enqueue(b, "acme", "orders", "p3", 0, 3, "k3")
+    b = e3.broker
+    assert(str_contains(e3.err, "quota"))
+    assert(b.quota_rejected_total == 1)
+
+    // Duplicate idempotency retry still succeeds even at quota
+    let dup: EnqueueOutcome = conduit_enqueue(b, "acme", "orders", "p1", 0, 3, "k1")
+    b = dup.broker
+    assert(dup.deduplicated)
+    assert(str_len(dup.err) == 0)
+
+    // Another tenant ("beta") is isolated and unaffected
+    let ob: EnqueueOutcome = conduit_enqueue(b, "beta", "orders", "b1", 0, 3, "")
+    b = ob.broker
+    assert(str_len(ob.err) == 0)
+
+    // Leasing one job frees a ready slot, but a batch of 2 still exceeds max_ready=2 atomically
+    let lo: LeaseOutcome = conduit_lease_open(b, "acme", "orders", "w1", 30000)
+    b = lo.broker
+    assert(lo.info.found)
+    let batch_fail: BatchEnqueueOutcome = conduit_enqueue_batch(b, "acme", "orders", "x1\nx2", 5, 0, 3, 0)
+    b = batch_fail.broker
+    assert(str_contains(batch_fail.err, "quota"))
+    assert(batch_fail.count == 0)
+
+    let ls: DeliveryLease = conduit_lease_begin("acme", lo.info)
+    b = conduit_ack(b, ls).unwrap_or(b)
+}
+
+pub fn test_v07_http_tenant_quota_and_429_backpressure()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_v07http_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+
+    let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = hr.broker
+    assert(str_contains(hr.response, "\"version\":\"0.7.0\""))
+
+    let qr: HttpDispatchResult = conduit_http_dispatch(b, "POST /tenant/quota?tenant=shop&max_ready=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = qr.broker
+    assert(str_contains(qr.response, "200 OK"))
+    assert(str_contains(qr.response, "\"max_ready\":1"))
+
+    let ok1: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/orders/enqueue?tenant=shop HTTP/1.1\r\nHost: localhost\r\n\r\nfirst")
+    b = ok1.broker
+    assert(str_contains(ok1.response, "200 OK"))
+
+    let rej: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/orders/enqueue?tenant=shop HTTP/1.1\r\nHost: localhost\r\n\r\nsecond")
+    b = rej.broker
+    assert(str_contains(rej.response, "429 Too Many Requests"))
+
+    let met: HttpDispatchResult = conduit_http_dispatch(b, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    b = met.broker
+    assert(str_contains(met.response, "conduit_quota_rejected_total 1"))
+}
+
+pub fn test_end_to_end_strata_outbox_dag_aead_pipeline()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_e2e_pipe_", i64_to_str(clock_now_ns()))
+    let mut cli: ConduitClient = client_open(dir, "store_prod").unwrap_or(ConduitClient { tenant: "store_prod", broker: conduit_empty_broker(dir) })
+
+    // 1. Configure tenant quota + schema contract via SDK
+    cli = client_set_tenant_quota(cli, 10).unwrap_or(cli)
+    cli = client_set_schema(cli, "orders", "order_id,amount").unwrap_or(cli)
+
+    // 2. Relay a Strata MVCC outbox record (seq=42) -> enqueues job + publishes audit stream
+    let pay: str = "{\"order_id\":\"ORD-7001\",\"amount\":1499}"
+    let r1: OutboxRelayResult = client_outbox_relay(cli, "orders", "audit", "ORD-7001", 42, pay)
+    cli = r1.client
+    assert(str_len(r1.err) == 0)
+    assert(!r1.deduplicated)
+    assert(r1.stream_offset == 1)
+
+    // 3. Duplicate relay of same Strata seq=42 deduplicates cleanly
+    let r2: OutboxRelayResult = client_outbox_relay(cli, "orders", "audit", "ORD-7001", 42, pay)
+    cli = r2.client
+    assert(r2.deduplicated)
+    assert(str_eq(r2.job_id, r1.job_id))
+
+    // 4. Add downstream Workflow DAG child depending on the relayed order job
+    let child_pay: str = "{\"order_id\":\"ORD-7001\",\"amount\":1499,\"stage\":\"ship\"}"
+    let ch: ClientEnqueueResult = client_enqueue_dag(cli, "orders", child_pay, 8, 0, 3, "ship_7001", r1.job_id)
+    cli = ch.client
+    assert(str_len(ch.err) == 0)
+    assert(str_contains(client_dag_status(cli, "orders", ch.job_id), "\"satisfied\":false"))
+
+    // 5. Lease parent order, record progress checkpoint, ack with linear DeliveryLease
+    let lo1: ClientLeaseResult = client_lease(cli, "orders", "worker_pay", 30000)
+    cli = lo1.client
+    assert(lo1.info.found)
+    assert(str_eq(lo1.info.job_id, r1.job_id))
+    cli = client_report_progress(cli, "orders", lo1.info.job_id, "worker_pay", 50, "captured").unwrap_or(cli)
+    assert(str_contains(client_job_inspect(cli, "orders", lo1.info.job_id), "\"progress_pct\":50"))
+    let ls1: DeliveryLease = client_begin_lease(cli, lo1.info)
+    cli = client_ack(cli, ls1).unwrap_or(cli)
+
+    // 6. Child DAG job is now unlocked, leased, and acked
+    assert(str_contains(client_dag_status(cli, "orders", ch.job_id), "\"satisfied\":true"))
+    let lo2: ClientLeaseResult = client_lease(cli, "orders", "worker_ship", 30000)
+    cli = lo2.client
+    assert(lo2.info.found)
+    assert(str_eq(lo2.info.job_id, ch.job_id))
+    let ls2: DeliveryLease = client_begin_lease(cli, lo2.info)
+    cli = client_ack(cli, ls2).unwrap_or(cli)
+
+    // 7. Verify cryptographic BLAKE2b-256 Merkle WAL on disk
+    let vr: VerifyResult = conduit_verify_on_disk(cli.broker)
+    assert(vr.ok)
+    assert(vr.checked_frames >= 7)
 }
