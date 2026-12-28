@@ -1,6 +1,6 @@
 # Conduit
 
-**Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
+**Version `0.4.0`** · **Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
 
 ![Conduit Architecture](assets/architecture.svg)
 
@@ -51,8 +51,10 @@ nc build --release src/main.nc -o conduit
 ./conduit compact --dir ./my_broker
 ./conduit metrics --dir ./my_broker
 
-# Start live HTTP/1.1 REST + /metrics server with constant-time Bearer Auth
-./conduit serve --dir ./my_broker --port 7433 --auth-token "your-secret-token"
+# Start live HTTP/1.1 REST + Web Console + /metrics server with constant-time Bearer Auth
+./conduit serve --dir ./my_broker --host 127.0.0.1 --port 7433 --auth-token "your-secret-token" --node-id node-1 --peers "node-2,node-3"
+# Global tenant flag for CLI commands (default: "default"): --tenant <id>
+# Additional serve flag: --max-reqs <n> (default: 0 = unlimited)
 ```
 
 ## Typed Client SDK, AEAD & Linear Lease API (Embedded `.nc`)
@@ -92,7 +94,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 
 | Method & Route | Description |
 | :--- | :--- |
-| `GET /`, `GET /ui` | Built-in zero-dependency live Web Console (stats, cluster, Merkle, ConduitQL runner) |
+| `GET /`, `GET /ui` | Built-in zero-dependency live Web Console (stats, cluster, Merkle, ConduitQL runner; always open) |
 | `GET /health` | Liveness check (`{"ok":true,"engine":"conduit","version":"0.4.0"}`, always open) |
 | `GET /metrics` | Prometheus text exposition metrics (`conduit_jobs_ready`, `conduit_wal_seq`, etc.) |
 | `GET /stats` | Live queue, stream, cron & Merkle root statistics |
@@ -133,6 +135,10 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server, constant-time Bearer Auth, `/replicate`, `/metrics` |
 | `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 20-suite test harness |
+
+## Contributors & AI Agents
+
+See [`AGENTS.md`](AGENTS.md) for capability boundaries, architectural invariants, versioning rules (`MAJOR.FEATURE.HOTFIX`), verification commands, and PR workflow.
 
 ## License
 
