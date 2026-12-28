@@ -734,6 +734,10 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
         return CqlExecResult { broker: b_in, res: cql_ok(200, conduit_stream_lag_json(b_in, tenant, stream, group)) }
     }
 
+    if str_eq(op, "EXPORT") {
+        return CqlExecResult { broker: b_in, res: cql_ok(200, conduit_export_json(b_in, tenant)) }
+    }
+
     if str_eq(op, "CLUSTER") {
         let sub: str = tok_at(cmd, 1)
         if str_eq(sub, "STATUS") {

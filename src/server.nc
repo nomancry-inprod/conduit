@@ -156,7 +156,7 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         }
         return HttpDispatchResult {
             broker: b_in,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.8.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.9.0\"}"),
         }
     }
 
@@ -216,6 +216,20 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         j = str_concat(j, json_quote(vr.reason))
         j = str_concat(j, "}")
         return HttpDispatchResult { broker: b, response: http_json_resp(200, j) }
+    }
+
+    if str_eq(path, "/cluster/vote") && str_eq(method, "POST") {
+        let voter: str = extract_query_param(raw_path, "voter", "")
+        let vterm: i64 = parse_i64(extract_query_param(raw_path, "term", "1"))
+        let granted_s: str = extract_query_param(raw_path, "granted", "true")
+        let granted: bool = str_eq(granted_s, "true") || str_eq(granted_s, "1")
+        let mut b: ConduitBroker = b_in
+        b.cluster = cluster_receive_vote(b.cluster, voter, vterm, granted, b.seq)
+        return HttpDispatchResult { broker: b, response: http_json_resp(200, cluster_status_json(b.cluster)) }
+    }
+
+    if str_eq(path, "/export") && str_eq(method, "GET") {
+        return HttpDispatchResult { broker: b_in, response: http_json_resp(200, conduit_export_json(b_in, tenant)) }
     }
 
     if str_eq(path, "/cluster/stepdown") && str_eq(method, "POST") {

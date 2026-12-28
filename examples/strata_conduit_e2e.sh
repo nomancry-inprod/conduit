@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Real Live End-to-End Integration Harness: Strata (DB) <-> Conduit (Broker v0.8.0)
+# Real Live End-to-End Integration Harness: Strata (DB) <-> Conduit (Broker v0.9.0)
 # Usage: bash examples/strata_conduit_e2e.sh <path-to-strata-bin> <path-to-conduit-bin>
 
 STRATA_BIN="${1:?usage: $0 <strata-bin> <conduit-bin>}"
@@ -31,7 +31,7 @@ OUTBOX_RAW="$("$STRATA_BIN" exec --dir "$STRATA_DIR" --q 'GET outbox:ORD-7001')"
 echo "Strata outbox read: $OUTBOX_RAW"
 echo "$OUTBOX_RAW" | grep -q 'ORD-7001'
 
-echo "=== [2/7] Initializing Conduit v0.8.0 & configuring schema + tenant quota ==="
+echo "=== [2/7] Initializing Conduit v0.9.0 & configuring schema + tenant quota ==="
 "$CONDUIT_BIN" init --dir "$CONDUIT_DIR" >/dev/null
 "$CONDUIT_BIN" exec --dir "$CONDUIT_DIR" --tenant store_prod --q 'SCHEMA SET orders REQUIRED order_id,amount' >/dev/null
 "$CONDUIT_BIN" exec --dir "$CONDUIT_DIR" --tenant store_prod --q 'QUOTA SET 2' >/dev/null
@@ -49,7 +49,7 @@ done
 
 HEALTH="$(curl -fsS "http://127.0.0.1:$PORT/health")"
 echo "Health: $HEALTH"
-echo "$HEALTH" | grep -q '"version":"0.8.0"'
+echo "$HEALTH" | grep -q '"version":"0.9.0"'
 
 # Verify unauthenticated request is rejected with 401
 UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/stats")"
@@ -122,7 +122,7 @@ METRICS="$(curl -fsS -H "Authorization: Bearer $AUTH_TOKEN" "http://127.0.0.1:$P
 echo "$METRICS" | grep -q 'conduit_quota_rejected_total 1'
 echo "$METRICS" | grep -q 'conduit_jobs_acked_total 1'
 UI_HTML="$(curl -fsS "http://127.0.0.1:$PORT/ui")"
-echo "$UI_HTML" | grep -q 'Conduit v0.8.0'
+echo "$UI_HTML" | grep -q 'Conduit v0.9.0'
 echo "Metrics & Web Console verified!"
 
 # Stop server before offline WAL check
@@ -138,4 +138,4 @@ echo "Conduit verify: $CONDUIT_VERIFY"
 echo "$STRATA_VERIFY" | grep -q '"ok":true'
 echo "$CONDUIT_VERIFY" | grep -q '"ok":true'
 
-echo "=== E2E PASS: Strata <-> Conduit v0.8.0 Live Integration Verified! ==="
+echo "=== E2E PASS: Strata <-> Conduit v0.9.0 Live Integration Verified! ==="
