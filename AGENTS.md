@@ -1,11 +1,11 @@
-# AGENTS.md — Conduit
+# AGENTS.md: Conduit
 
 Guidance for AI coding agents and contributors working in **`nomancry-inprod/conduit`**.
 
 ## 1. Overview & Current Version
 
 - **Package**: `conduit`
-- **Current Version**: **`0.4.0`** (authoritative source: `nc.toml` `[package].version`)
+- **Current Version**: **`0.9.0`** (authoritative source: `nc.toml` `[package].version`)
 - **Entry Point**: `src/main.nc`
 - **Language**: Pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry) (`.nc`), compiled to a standalone ISO C99 native binary with zero external runtime dependencies.
 - **Role**: Zero-panic, capability-bounded, linear-lease durable message broker, job queue, pub/sub stream store, workflow DAG coordinator, and persistent cron scheduler.
@@ -54,13 +54,13 @@ allow_hosts = ["127.0.0.1", "localhost"]
 
 | Path | Capabilities (`uses`) | Role |
 | :--- | :--- | :--- |
-| `nc.toml` | — | Package manifest, version (`0.4.0`), entry point, capability policy |
-| `.gitignore` | — | Ignores build output, `conduit_data/`, `.nc-cache/`, `.nc/`, temp files |
-| `LICENSE` | — | Apache-2.0 license |
-| `README.md` | — | Public documentation, Quick Start, ConduitQL & HTTP/1.1 reference |
-| `AGENTS.md` | — | Contributor and AI agent guide (this file) |
-| `assets/architecture.svg` | — | Architecture diagram referenced by `README.md` |
-| `src/types.nc` | — (pure types) | `linear struct DeliveryLease`, `ConduitBroker`, WAL/Stats/Lease/Outcome types |
+| `nc.toml` |, | Package manifest, version (`0.9.0`), entry point, capability policy |
+| `.gitignore` |: | Ignores build output, `conduit_data/`, `.nc-cache/`, `.nc/`, temp files |
+| `LICENSE` |: | Apache-2.0 license |
+| `README.md` |: | Public documentation, Quick Start, ConduitQL & HTTP/1.1 reference |
+| `AGENTS.md` |, | Contributor and AI agent guide (this file) |
+| `assets/architecture.svg` |: | Architecture diagram referenced by `README.md` |
+| `src/types.nc` |, (pure types) | `linear struct DeliveryLease`, `ConduitBroker`, WAL/Stats/Lease/Outcome types |
 | `src/merkle.nc` | `[]` | BLAKE2b-256 hashing, Merkle tree root/proof/verify, parsing & list helpers |
 | `src/log_codec.nc` | `[]` | Length-prefixed WAL frame and snapshot encoder/decoder |
 | `src/crypto_at_rest.nc` | `[]` | `crypto_kdf`, XChaCha20-Poly1305 AEAD, keyed BLAKE2b-256 Encrypt-then-MAC |
