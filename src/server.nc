@@ -156,7 +156,7 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         }
         return HttpDispatchResult {
             broker: b_in,
-            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.4.0\"}"),
+            response: http_json_resp(200, "{\"ok\":true,\"engine\":\"conduit\",\"version\":\"0.5.0\"}"),
         }
     }
 
@@ -262,6 +262,11 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
         return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
     }
 
+    if str_eq(path, "/sweep") && str_eq(method, "POST") {
+        let out: CqlExecResult = conduit_exec_cql(b_in, tenant, "SWEEP")
+        return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
+    }
+
     if str_eq(path, "/cron/tick") && str_eq(method, "POST") {
         let out: CqlExecResult = conduit_exec_cql(b_in, tenant, "CRON TICK")
         return HttpDispatchResult { broker: out.broker, response: http_json_resp(out.res.status, out.res.body_json) }
@@ -282,7 +287,8 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
             let retries: i64 = parse_i64(extract_query_param(raw_path, "retries", "3"))
             let idem: str = extract_query_param(raw_path, "idem", "")
             let deps_csv: str = extract_query_param(raw_path, "depends_on", "")
-            let enq: EnqueueOutcome = conduit_enqueue_dag(b_in, tenant, queue, body, priority, delay_ms, retries, idem, deps_csv)
+            let expires_in_ms: i64 = parse_i64(extract_query_param(raw_path, "expires_in_ms", "0"))
+            let enq: EnqueueOutcome = conduit_enqueue_full(b_in, tenant, queue, body, priority, delay_ms, retries, idem, deps_csv, expires_in_ms)
             if str_len(enq.err) > 0 {
                 return HttpDispatchResult { broker: enq.broker, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(enq.err)), "}")) }
             }
@@ -321,6 +327,31 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
             let rr: res[ConduitBroker, str] = conduit_set_rate_limit(b_in, tenant, queue, per_sec)
             match rr {
                 Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"queue\":", json_quote(queue)), str_concat(",\"per_sec\":", str_concat(i64_to_str(per_sec), "}")))) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
+        if str_eq(action, "pause") && str_eq(method, "POST") {
+            let pr: res[ConduitBroker, str] = conduit_pause_queue(b_in, tenant, queue)
+            match pr {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"paused\":", json_quote(queue)), "}")) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
+        if str_eq(action, "resume") && str_eq(method, "POST") {
+            let rr: res[ConduitBroker, str] = conduit_resume_queue(b_in, tenant, queue)
+            match rr {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"resumed\":", json_quote(queue)), "}")) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+            }
+        }
+
+        if str_eq(action, "schema") && str_eq(method, "POST") {
+            let req: str = extract_query_param(raw_path, "required", body)
+            let sr: res[ConduitBroker, str] = conduit_set_schema(b_in, tenant, queue, req)
+            match sr {
+                Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"queue\":", json_quote(queue)), str_concat(",\"required\":", str_concat(json_quote(req), "}")))) },
                 Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(400, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
             }
         }

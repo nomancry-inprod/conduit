@@ -64,6 +64,10 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
     let empty_jobs: map[str, str] = map[str, str]()
     let empty_pri: map[str, i64] = map[str, i64]()
     let empty_deps: map[str, str] = map[str, str]()
+    let empty_exp: map[str, i64] = map[str, i64]()
+    let empty_paused: map[str, bool] = map[str, bool]()
+    let empty_schemas: map[str, str] = map[str, str]()
+    let empty_sret: map[str, i64] = map[str, i64]()
     let empty_rl: map[str, i64] = map[str, i64]()
     let empty_ws: map[str, i64] = map[str, i64]()
     let empty_wc: map[str, i64] = map[str, i64]()
@@ -85,6 +89,13 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         job_ids_nl: "",
         job_priorities: empty_pri,
         job_deps: empty_deps,
+        job_expires_at: empty_exp,
+        queue_paused: empty_paused,
+        queue_paused_keys_nl: "",
+        queue_schemas: empty_schemas,
+        queue_schema_keys_nl: "",
+        stream_retention: empty_sret,
+        stream_retention_keys_nl: "",
         queue_rate_limits: empty_rl,
         queue_rate_keys_nl: "",
         queue_window_sec: empty_ws,
@@ -108,6 +119,7 @@ pub fn conduit_empty_broker(dir: str) -> ConduitBroker {
         throttled_total: 0,
         extended_total: 0,
         replayed_total: 0,
+        expired_total: 0,
         torn_tail: false,
         wal_valid_len: 0,
         next_job_num: 1,
@@ -254,6 +266,35 @@ pub fn conduit_dag_status_json(b: ConduitBroker, tenant: str, queue: str, job_id
         }
     }
     return "{\"ok\":false,\"error\":\"unreachable\"}"
+}
+
+
+pub fn validate_payload_schema(payload: str, required_csv: str) -> res[bool, str] {
+    let req: str = str_trim(required_csv)
+    if str_len(req) == 0 {
+        return Ok(true)
+    }
+    let p: str = str_trim(payload)
+    if !str_starts_with(p, "{") || !str_ends_with(p, "}") {
+        return Err("schema validation failed: payload must be a JSON object")
+    }
+    let total: i64 = str_len(req)
+    let mut pos: i64 = 0
+    while pos < total {
+        let comma: i64 = find_char(req, ",", pos)
+        let mut end: i64 = total
+        if comma >= 0 { end = comma }
+        let fld: str = str_trim(str_slice(req, pos, end))
+        if str_len(fld) > 0 {
+            let needle: str = str_concat(str_concat("\"", fld), "\":")
+            if !str_contains(p, needle) {
+                return Err(str_concat("schema validation failed: missing required field ", fld))
+            }
+        }
+        if comma < 0 { return Ok(true) }
+        pos = comma + 1
+    }
+    return Ok(true)
 }
 
 pub fn pack_job(
@@ -444,6 +485,15 @@ pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {
             dm.set(jkey, deps_s)
             b.job_deps = dm
         }
+        let exp_s: str = field_at(f.meta, "|", 5)
+        if str_len(exp_s) > 0 {
+            let exp_ms: i64 = parse_i64(exp_s)
+            if exp_ms > 0 {
+                let mut em: map[str, i64] = b.job_expires_at
+                em.set(jkey, exp_ms)
+                b.job_expires_at = em
+            }
+        }
         b.job_ids_nl = nl_add_unique(b.job_ids_nl, jkey)
         if str_len(idem) > 0 {
             let ikey: str = scoped_idem_key(f.tenant, f.queue, idem)
@@ -569,6 +619,51 @@ pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {
         b.queue_rate_keys_nl = nl_add_unique(b.queue_rate_keys_nl, qkey)
     }
 
+    if str_eq(f.op, "EXPIRE") {
+        let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
+        let prev_opt: opt[str] = b.jobs.get(jkey)
+        match prev_opt {
+            Some(prev) => {
+                let att: i64 = job_field_attempt(prev)
+                let max_r: i64 = job_field_max_retries(prev)
+                let avail: i64 = job_field_available_at(prev)
+                let pay: str = job_field_payload(prev)
+                let rec: str = pack_job("expired", att, max_r, avail, 0, "", "ttl_expired", pay)
+                let mut jm: map[str, str] = b.jobs
+                jm.set(jkey, rec)
+                b.jobs = jm
+                b.expired_total = b.expired_total + 1
+            }
+            None => {}
+        }
+    }
+
+    if str_eq(f.op, "QPAUSE") {
+        let qkey: str = scoped_stream_key(f.tenant, f.queue)
+        let is_p: bool = str_eq(f.meta, "1")
+        let mut qpm: map[str, bool] = b.queue_paused
+        qpm.set(qkey, is_p)
+        b.queue_paused = qpm
+        b.queue_paused_keys_nl = nl_add_unique(b.queue_paused_keys_nl, qkey)
+    }
+
+    if str_eq(f.op, "QSCHEMA") {
+        let qkey: str = scoped_stream_key(f.tenant, f.queue)
+        let mut qsm: map[str, str] = b.queue_schemas
+        qsm.set(qkey, f.meta)
+        b.queue_schemas = qsm
+        b.queue_schema_keys_nl = nl_add_unique(b.queue_schema_keys_nl, qkey)
+    }
+
+    if str_eq(f.op, "SRET") {
+        let skey: str = scoped_stream_key(f.tenant, f.queue)
+        let keep: i64 = parse_i64(f.meta)
+        let mut srm: map[str, i64] = b.stream_retention
+        srm.set(skey, keep)
+        b.stream_retention = srm
+        b.stream_retention_keys_nl = nl_add_unique(b.stream_retention_keys_nl, skey)
+    }
+
     if str_eq(f.op, "REPLAY") {
         let jkey: str = scoped_job_key(f.tenant, f.queue, f.item_id)
         let prev_opt: opt[str] = b.jobs.get(jkey)
@@ -599,6 +694,12 @@ pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {
         let eval: str = str_concat(str_concat(i64_to_str(f.ts_ms), "|"), f.payload)
         let mut se: map[str, str] = b.stream_events
         se.set(ekey, eval)
+        let keep: i64 = b.stream_retention.get(skey).unwrap_or(0)
+        if keep > 0 && next_off > keep {
+            let drop_off: i64 = next_off - keep
+            let dkey: str = scoped_stream_event_key(f.tenant, f.queue, drop_off)
+            se.remove(dkey)
+        }
         b.stream_events = se
         b.published_total = b.published_total + 1
     }
@@ -748,6 +849,29 @@ pub fn load_snapshot_buf(b_in: ConduitBroker, buf: str) -> res[ConduitBroker, st
             dm.set(key, val)
             b.job_deps = dm
         }
+        if str_eq(kind, "JEXP") {
+            let mut em: map[str, i64] = b.job_expires_at
+            em.set(key, parse_i64(val))
+            b.job_expires_at = em
+        }
+        if str_eq(kind, "QPAU") {
+            let mut qpm: map[str, bool] = b.queue_paused
+            qpm.set(key, str_eq(val, "1"))
+            b.queue_paused = qpm
+            b.queue_paused_keys_nl = nl_add_unique(b.queue_paused_keys_nl, key)
+        }
+        if str_eq(kind, "QSCH") {
+            let mut qsm: map[str, str] = b.queue_schemas
+            qsm.set(key, val)
+            b.queue_schemas = qsm
+            b.queue_schema_keys_nl = nl_add_unique(b.queue_schema_keys_nl, key)
+        }
+        if str_eq(kind, "SRET") {
+            let mut srm: map[str, i64] = b.stream_retention
+            srm.set(key, parse_i64(val))
+            b.stream_retention = srm
+            b.stream_retention_keys_nl = nl_add_unique(b.stream_retention_keys_nl, key)
+        }
         pos = p_nl + 1
     }
     return Ok(b)
@@ -883,7 +1007,7 @@ pub fn append_op(
     return Err("unreachable")
 }
 
-pub fn conduit_enqueue_dag(
+pub fn conduit_enqueue_full(
     b_in: ConduitBroker,
     tenant: str,
     queue: str,
@@ -892,7 +1016,8 @@ pub fn conduit_enqueue_dag(
     delay_ms: i64,
     max_retries: i64,
     idem_key: str,
-    deps_csv: str
+    deps_csv: str,
+    expires_in_ms: i64
 ) -> EnqueueOutcome
     uses [FS.Read, FS.Write, Clock]
 {
@@ -900,6 +1025,15 @@ pub fn conduit_enqueue_dag(
         return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: "invalid queue name" }
     }
     let t: str = norm_tenant(tenant)
+    let qkey: str = scoped_stream_key(t, queue)
+    let req_schema: str = b_in.queue_schemas.get(qkey).unwrap_or("")
+    if str_len(req_schema) > 0 {
+        let sv: res[bool, str] = validate_payload_schema(payload, req_schema)
+        match sv {
+            Err(se) => return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: se },
+            Ok(_) => {}
+        }
+    }
     if str_len(idem_key) > 0 {
         let ikey: str = scoped_idem_key(t, queue, idem_key)
         let existing: opt[str] = b_in.idem_index.get(ikey)
@@ -935,9 +1069,13 @@ pub fn conduit_enqueue_dag(
     meta = str_concat(meta, idem_key)
     meta = str_concat(meta, "|")
     meta = str_concat(meta, i64_to_str(pri))
-    if str_len(clean_deps) > 0 {
+    if str_len(clean_deps) > 0 || expires_in_ms > 0 {
         meta = str_concat(meta, "|")
         meta = str_concat(meta, clean_deps)
+        if expires_in_ms > 0 {
+            meta = str_concat(meta, "|")
+            meta = str_concat(meta, i64_to_str(now_ms + expires_in_ms))
+        }
     }
 
     let ap: res[ConduitBroker, str] = append_op(b_in, "ENQ", t, queue, jid, payload, meta)
@@ -946,6 +1084,22 @@ pub fn conduit_enqueue_dag(
         Err(e) => return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: e },
     }
     return EnqueueOutcome { broker: b_in, job_id: "", deduplicated: false, err: "unreachable" }
+}
+
+pub fn conduit_enqueue_dag(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue: str,
+    payload: str,
+    priority: i64,
+    delay_ms: i64,
+    max_retries: i64,
+    idem_key: str,
+    deps_csv: str
+) -> EnqueueOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    return conduit_enqueue_full(b_in, tenant, queue, payload, priority, delay_ms, max_retries, idem_key, deps_csv, 0)
 }
 
 pub fn conduit_enqueue_priority(
@@ -978,11 +1132,15 @@ pub fn conduit_enqueue(
 }
 
 pub fn empty_lease_info() -> LeaseInfo {
-    return LeaseInfo { found: false, job_id: "", queue: "", worker_id: "", attempt: 0, priority: 5, throttled: false, payload: "" }
+    return LeaseInfo { found: false, job_id: "", queue: "", worker_id: "", attempt: 0, priority: 5, throttled: false, paused: false, payload: "" }
 }
 
 pub fn throttled_lease_info(queue: str) -> LeaseInfo {
-    return LeaseInfo { found: false, job_id: "", queue: queue, worker_id: "", attempt: 0, priority: 5, throttled: true, payload: "" }
+    return LeaseInfo { found: false, job_id: "", queue: queue, worker_id: "", attempt: 0, priority: 5, throttled: true, paused: false, payload: "" }
+}
+
+pub fn paused_lease_info(queue: str) -> LeaseInfo {
+    return LeaseInfo { found: false, job_id: "", queue: queue, worker_id: "", attempt: 0, priority: 5, throttled: false, paused: true, payload: "" }
 }
 
 pub fn conduit_lease_open(
@@ -1002,6 +1160,11 @@ pub fn conduit_lease_open(
     let qkey: str = scoped_stream_key(t, queue)
     let now_ms: i64 = clock_now_ms()
     let cur_sec: i64 = now_ms / 1000
+
+    // Queue pause gate
+    if b.queue_paused.get(qkey).unwrap_or(false) {
+        return LeaseOutcome { broker: b, info: paused_lease_info(queue) }
+    }
 
     // Per-queue token-bucket rate limit enforcement
     let rlim: i64 = b.queue_rate_limits.get(qkey).unwrap_or(0)
@@ -1041,7 +1204,9 @@ pub fn conduit_lease_open(
                     let luntil: i64 = job_field_lease_until(rec)
                     let deps_csv: str = b.job_deps.get(jkey).unwrap_or("")
                     let deps_ok: bool = dag_deps_satisfied(b, t, queue, deps_csv)
-                    let is_ready: bool = str_eq(st, "ready") && avail <= now_ms && deps_ok
+                    let exp_at: i64 = b.job_expires_at.get(jkey).unwrap_or(0)
+                    let not_expired: bool = exp_at <= 0 || exp_at > now_ms
+                    let is_ready: bool = str_eq(st, "ready") && avail <= now_ms && deps_ok && not_expired
                     let is_expired_lease: bool = str_eq(st, "leased") && luntil > 0 && luntil <= now_ms
                     if is_ready || is_expired_lease {
                         let pri: i64 = b.job_priorities.get(jkey).unwrap_or(5)
@@ -1094,6 +1259,7 @@ pub fn conduit_lease_open(
                     attempt: att,
                     priority: best_pri,
                     throttled: false,
+                    paused: false,
                     payload: pay,
                 },
             }
@@ -1156,6 +1322,80 @@ pub fn conduit_set_rate_limit(
         return Err("rate limit must be >= 0")
     }
     return append_op(b_in, "QLIMIT", norm_tenant(tenant), queue, "", "", i64_to_str(per_sec))
+}
+
+pub fn conduit_pause_queue(b_in: ConduitBroker, tenant: str, queue: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) { return Err("invalid queue name") }
+    return append_op(b_in, "QPAUSE", norm_tenant(tenant), queue, "", "", "1")
+}
+
+pub fn conduit_resume_queue(b_in: ConduitBroker, tenant: str, queue: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) { return Err("invalid queue name") }
+    return append_op(b_in, "QPAUSE", norm_tenant(tenant), queue, "", "", "0")
+}
+
+pub fn conduit_set_schema(b_in: ConduitBroker, tenant: str, queue: str, required_csv: str) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(queue) { return Err("invalid queue name") }
+    return append_op(b_in, "QSCHEMA", norm_tenant(tenant), queue, "", "", str_trim(required_csv))
+}
+
+pub fn conduit_set_stream_retention(b_in: ConduitBroker, tenant: str, stream: str, max_events: i64) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
+    if !is_safe_ident(stream) { return Err("invalid stream name") }
+    if max_events < 0 { return Err("max_events must be >= 0") }
+    return append_op(b_in, "SRET", norm_tenant(tenant), stream, "", "", i64_to_str(max_events))
+}
+
+pub fn conduit_sweep_expired(b_in: ConduitBroker, tenant: str) -> SweepOutcome
+    uses [FS.Read, FS.Write, Clock]
+{
+    let mut b: ConduitBroker = b_in
+    let t: str = norm_tenant(tenant)
+    let tpref: str = str_concat(t, "::")
+    let tplen: i64 = str_len(tpref)
+    let now_ms: i64 = clock_now_ms()
+    let n: i64 = nl_count(b.job_ids_nl)
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let jkey: str = nl_at(b.job_ids_nl, i)
+        if str_starts_with(jkey, tpref) {
+            let exp_at: i64 = b.job_expires_at.get(jkey).unwrap_or(0)
+            if exp_at > 0 && exp_at <= now_ms {
+                let rec_opt: opt[str] = b.jobs.get(jkey)
+                match rec_opt {
+                    Some(rec) => {
+                        if str_eq(job_field_state(rec), "ready") {
+                            let rest: str = str_slice(jkey, tplen, str_len(jkey))
+                            let sep: i64 = find_char(rest, ":", 0)
+                            if sep > 0 && sep + 2 < str_len(rest) {
+                                let q: str = str_slice(rest, 0, sep)
+                                let jid: str = str_slice(rest, sep + 2, str_len(rest))
+                                let er: res[ConduitBroker, str] = append_op(b, "EXPIRE", t, q, jid, "", "")
+                                match er {
+                                    Ok(nb) => {
+                                        b = nb
+                                        count = count + 1
+                                    }
+                                    Err(err_s) => return SweepOutcome { broker: b, expired: count, err: err_s },
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        i = i + 1
+    }
+    return SweepOutcome { broker: b, expired: count, err: "" }
 }
 
 pub fn pack_lease_token(tenant: str, queue: str, job_id: str) -> str {
@@ -1716,6 +1956,10 @@ pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
         if str_len(dep_v) > 0 {
             snap = str_concat(snap, snap_encode_entry("JDEP", jkey, dep_v))
         }
+        let exp_v: i64 = b.job_expires_at.get(jkey).unwrap_or(0)
+        if exp_v > 0 {
+            snap = str_concat(snap, snap_encode_entry("JEXP", jkey, i64_to_str(exp_v)))
+        }
         pi = pi + 1
     }
 
@@ -1726,6 +1970,35 @@ pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
         let rlim: i64 = b.queue_rate_limits.get(qkey).unwrap_or(0)
         snap = str_concat(snap, snap_encode_entry("QLIM", qkey, i64_to_str(rlim)))
         ri = ri + 1
+    }
+
+    let qpn: i64 = nl_count(b.queue_paused_keys_nl)
+    let mut qpi: i64 = 0
+    while qpi < qpn {
+        let qkey: str = nl_at(b.queue_paused_keys_nl, qpi)
+        let is_p: bool = b.queue_paused.get(qkey).unwrap_or(false)
+        let mut pval: str = "0"
+        if is_p { pval = "1" }
+        snap = str_concat(snap, snap_encode_entry("QPAU", qkey, pval))
+        qpi = qpi + 1
+    }
+
+    let qsn: i64 = nl_count(b.queue_schema_keys_nl)
+    let mut qsi: i64 = 0
+    while qsi < qsn {
+        let qkey: str = nl_at(b.queue_schema_keys_nl, qsi)
+        let sch: str = b.queue_schemas.get(qkey).unwrap_or("")
+        snap = str_concat(snap, snap_encode_entry("QSCH", qkey, sch))
+        qsi = qsi + 1
+    }
+
+    let srn: i64 = nl_count(b.stream_retention_keys_nl)
+    let mut sri: i64 = 0
+    while sri < srn {
+        let skey: str = nl_at(b.stream_retention_keys_nl, sri)
+        let keep: i64 = b.stream_retention.get(skey).unwrap_or(0)
+        snap = str_concat(snap, snap_encode_entry("SRET", skey, i64_to_str(keep)))
+        sri = sri + 1
     }
 
     let ws: res[i64, str] = fs_write_atomic(b.snap_path, snap)
@@ -1783,6 +2056,8 @@ pub fn conduit_prometheus_metrics(b: ConduitBroker) -> str {
     m = str_concat(m, i64_to_str(b.cluster.term))
     m = str_concat(m, "\n# HELP conduit_cluster_commit_seq Quorum-committed WAL sequence\n# TYPE conduit_cluster_commit_seq counter\nconduit_cluster_commit_seq ")
     m = str_concat(m, i64_to_str(b.cluster.commit_seq))
+    m = str_concat(m, "\n# HELP conduit_jobs_expired_total Total jobs expired by TTL\n# TYPE conduit_jobs_expired_total counter\nconduit_jobs_expired_total ")
+    m = str_concat(m, i64_to_str(b.expired_total))
     m = str_concat(m, "\n")
     return m
 }

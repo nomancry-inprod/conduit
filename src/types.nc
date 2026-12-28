@@ -67,6 +67,7 @@ pub struct LeaseInfo {
     attempt: i64,
     priority: i64,
     throttled: bool,
+    paused: bool,
     payload: str,
 }
 
@@ -103,6 +104,13 @@ pub struct ConduitBroker {
     job_ids_nl: str,
     job_priorities: map[str, i64],
     job_deps: map[str, str],
+    job_expires_at: map[str, i64],
+    queue_paused: map[str, bool],
+    queue_paused_keys_nl: str,
+    queue_schemas: map[str, str],
+    queue_schema_keys_nl: str,
+    stream_retention: map[str, i64],
+    stream_retention_keys_nl: str,
 
     // Per-queue token-bucket rate limiting (max leases/sec, 0 = unlimited)
     queue_rate_limits: map[str, i64],
@@ -138,9 +146,16 @@ pub struct ConduitBroker {
     throttled_total: i64,
     extended_total: i64,
     replayed_total: i64,
+    expired_total: i64,
 
     // Crash recovery state
     torn_tail: bool,
     wal_valid_len: i64,
     next_job_num: i64,
+}
+
+pub struct SweepOutcome {
+    broker: ConduitBroker,
+    expired: i64,
+    err: str,
 }
