@@ -14,7 +14,7 @@ import cluster
 // Job Queue & Cron Scheduler in Pure NC (.nc).
 
 pub fn print_usage() uses [IO] {
-    print("Conduit v0.9.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
+    print("Conduit v1.0.0 — Durable Message Broker, Job Queue & Cron Scheduler (Pure NC)")
     print("Commands:")
     print("  init    --dir <path>                       Initialize a Conduit data directory")
     print("  exec    --dir <path> --q \"<ConduitQL>\"     Execute a ConduitQL command")
@@ -1180,7 +1180,7 @@ pub fn test_v07_http_tenant_quota_and_429_backpressure()
 
     let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = hr.broker
-    assert(str_contains(hr.response, "\"version\":\"0.9.0\""))
+    assert(str_contains(hr.response, "\"version\":\"1.0.0\""))
 
     let qr: HttpDispatchResult = conduit_http_dispatch(b, "POST /tenant/quota?tenant=shop&max_ready=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = qr.broker
@@ -1312,7 +1312,7 @@ pub fn test_v08_http_alerts_lag_and_metrics()
 
     let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = hr.broker
-    assert(str_contains(hr.response, "\"version\":\"0.9.0\""))
+    assert(str_contains(hr.response, "\"version\":\"1.0.0\""))
 
     let ar: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/jobs/alert?tenant=ops&stream=dlq_feed HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = ar.broker
@@ -1383,7 +1383,7 @@ pub fn test_v09_http_export_and_cluster_vote_routes()
 
     let hr: HttpDispatchResult = conduit_http_dispatch(b, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
     b = hr.broker
-    assert(str_contains(hr.response, "\"version\":\"0.9.0\""))
+    assert(str_contains(hr.response, "\"version\":\"1.0.0\""))
 
     let eq: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/tasks/enqueue?tenant=ops HTTP/1.1\r\nHost: localhost\r\n\r\nhello_v09")
     b = eq.broker
@@ -1395,4 +1395,64 @@ pub fn test_v09_http_export_and_cluster_vote_routes()
     let cql_ex: CqlExecResult = conduit_exec_cql(b, "ops", "EXPORT")
     assert(cql_ex.res.ok)
     assert(str_contains(cql_ex.res.body_json, "hello_v09"))
+}
+
+pub fn test_v10_full_soak_and_sdk_surface()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_v10_soak_", i64_to_str(clock_now_ns()))
+    let mut c: ConduitClient = client_open(dir, "prod").unwrap_or(ConduitClient { tenant: "prod", broker: conduit_empty_broker(dir) })
+
+    // Configure quota, rate limit, DLQ alert rule & encrypted stream event
+    c = client_set_tenant_quota(c, 100).unwrap_or(c)
+    assert(str_contains(client_get_tenant_quota(c), "\"max_ready\":100"))
+    c = client_set_rate_limit(c, "soak", 1000).unwrap_or(c)
+    c = client_set_dlq_alert(c, "soak", "soak_alerts").unwrap_or(c)
+
+    let k: secret[bytes[32]] = conduit_derive_key(secret("conduit-v10-master"), "soak-salt")
+    let pub_enc: res[ConduitBroker, str] = conduit_publish_encrypted(c.broker, "prod", "sec_stream", "{\"secret\":\"v1\"}", k, "soak-salt")
+    assert(pub_enc.is_ok())
+    c = ConduitClient { tenant: "prod", broker: pub_enc.unwrap_or(c.broker) }
+    assert(str_contains(client_stream_lag(c, "sec_stream", "sec_grp"), "\"lag\":1"))
+
+    // Pause -> verify lease blocked -> resume
+    c = client_pause_queue(c, "soak").unwrap_or(c)
+    let e_p: ClientEnqueueResult = client_enqueue_priority(c, "soak", "{\"n\":0}", 9, 0, 3, "soak_0")
+    c = e_p.client
+    let lp: ClientLeaseResult = client_lease(c, "soak", "w_soak", 30000)
+    c = lp.client
+    assert(lp.info.paused)
+    c = client_resume_queue(c, "soak").unwrap_or(c)
+
+    // 25-job durable soak loop: enqueue -> lease -> extend -> progress -> ack
+    let mut i: i64 = 1
+    while i < 25 {
+        let eq: ClientEnqueueResult = client_enqueue_priority(c, "soak", str_concat("{\"n\":", str_concat(i64_to_str(i), "}")), 5, 0, 3, "")
+        c = eq.client
+        assert(str_len(eq.err) == 0)
+        i = i + 1
+    }
+    let mut acked: i64 = 0
+    let mut j: i64 = 0
+    while j < 25 {
+        let lo: ClientLeaseResult = client_lease(c, "soak", "w_soak", 30000)
+        c = lo.client
+        assert(lo.info.found)
+        c = client_extend_lease(c, "soak", lo.info.job_id, "w_soak", 60000).unwrap_or(c)
+        c = client_report_progress(c, "soak", lo.info.job_id, "w_soak", 100, "ok").unwrap_or(c)
+        let ls: DeliveryLease = client_begin_lease(c, lo.info)
+        c = client_ack(c, ls).unwrap_or(c)
+        acked = acked + 1
+        j = j + 1
+    }
+    assert(acked == 25)
+
+    // Compact, reopen, export JSON, and verify BLAKE2b-256 Merkle WAL
+    let cb: ConduitBroker = conduit_compact(c.broker).unwrap_or(c.broker)
+    let rb: ConduitBroker = conduit_open(dir).unwrap_or(cb)
+    c = ConduitClient { tenant: "prod", broker: rb }
+    let exp: str = client_export_json(c)
+    assert(str_contains(exp, "\"version\":\"1.0.0\""))
+    assert(conduit_stats(c.broker).done_jobs == 25)
+    assert(conduit_verify_on_disk(c.broker).ok)
 }

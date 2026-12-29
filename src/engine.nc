@@ -1768,7 +1768,7 @@ pub fn conduit_export_json(b: ConduitBroker, tenant: str) -> str {
     }
     streams_arr = str_concat(streams_arr, "]")
 
-    let mut j: str = "{\"ok\":true,\"version\":\"0.9.0\",\"tenant\":"
+    let mut j: str = "{\"ok\":true,\"version\":\"1.0.0\",\"tenant\":"
     j = str_concat(j, json_quote(t))
     j = str_concat(j, ",\"seq\":")
     j = str_concat(j, i64_to_str(b.seq))

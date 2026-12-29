@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Live Multi-Node Cluster Replication & Failover E2E Harness: Conduit v0.9.0
+# Live Multi-Node Cluster Replication & Failover E2E Harness: Conduit v1.0.0
 # Usage: bash examples/cluster_failover_e2e.sh <path-to-conduit-bin>
 
 CONDUIT_BIN="${1:?usage: $0 <conduit-bin>}"
@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/6] Starting 2-node Conduit v0.9.0 cluster (node-1:$P1, node-2:$P2) ==="
+echo "=== [1/6] Starting 2-node Conduit v1.0.0 cluster (node-1:$P1, node-2:$P2) ==="
 "$CONDUIT_BIN" init --dir "$N1_DIR" >/dev/null
 "$CONDUIT_BIN" init --dir "$N2_DIR" >/dev/null
 
@@ -102,4 +102,4 @@ echo "$P2_LEAD" | grep -q '"role":"leader"'
 EXP2="$(curl -fsS -H "Authorization: Bearer $AUTH_TOKEN" "http://127.0.0.1:$P2/export?tenant=prod")"
 echo "$EXP2" | grep -q '"stream":"dlq_alerts"'
 
-echo "=== E2E PASS: Live 2-Node Conduit v0.9.0 Replication, DLQ Alerts & Failover Verified! ==="
+echo "=== E2E PASS: Live 2-Node Conduit v1.0.0 Replication, DLQ Alerts & Failover Verified! ==="
