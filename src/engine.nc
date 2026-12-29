@@ -5,6 +5,7 @@ import merkle
 import log_codec
 import crypto_at_rest
 import cluster
+import reflex_ctrl
 
 // Conduit Core Broker Engine:
 //   - Crash-safe append-only WAL (wal.conduit) + BLAKE2b-256 Merkle chain
@@ -454,20 +455,9 @@ pub fn compute_backoff_ms(base_ms: i64, attempt: i64) -> i64 {
     if b <= 0 {
         b = 100
     }
-    let mut exp: i64 = attempt - 1
-    if exp < 0 { exp = 0 }
-    if exp > 12 { exp = 12 }
-    let mut factor: i64 = 1
-    let mut i: i64 = 0
-    while i < exp {
-        factor = factor * 2
-        i = i + 1
-    }
-    let delay: i64 = b * factor
-    if delay > 3600000 {
-        return 3600000
-    }
-    return delay
+    let mut a: i64 = attempt - 1
+    if a < 0 { a = 0 }
+    return reflex_retry_delay_ms(a, b, 3600000, 1.0)
 }
 
 pub fn apply_frame_in_mem(b_in: ConduitBroker, f: LogFrame) -> ConduitBroker {

@@ -5,7 +5,7 @@ Guidance for AI coding agents and contributors working in **`nomancry-inprod/con
 ## 1. Overview & Current Version
 
 - **Package**: `conduit`
-- **Current Version**: **`0.9.0`** (authoritative source: `nc.toml` `[package].version`)
+- **Current Version**: **`1.0.0`** (authoritative source: `nc.toml` `[package].version`)
 - **Entry Point**: `src/main.nc`
 - **Language**: Pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry) (`.nc`), compiled to a standalone ISO C99 native binary with zero external runtime dependencies.
 - **Role**: Zero-panic, capability-bounded, linear-lease durable message broker, job queue, pub/sub stream store, workflow DAG coordinator, and persistent cron scheduler.
@@ -54,7 +54,7 @@ allow_hosts = ["127.0.0.1", "localhost"]
 
 | Path | Capabilities (`uses`) | Role |
 | :--- | :--- | :--- |
-| `nc.toml` |, | Package manifest, version (`0.9.0`), entry point, capability policy |
+| `nc.toml` |, | Package manifest, version (`1.0.0`), entry point, capability policy |
 | `.gitignore` |: | Ignores build output, `conduit_data/`, `.nc-cache/`, `.nc/`, temp files |
 | `LICENSE` |: | Apache-2.0 license |
 | `README.md` |: | Public documentation, Quick Start, ConduitQL & HTTP/1.1 reference |

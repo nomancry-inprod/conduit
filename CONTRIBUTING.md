@@ -1,6 +1,6 @@
 # Contributing to Conduit
 
-Conduit (`nomancry-inprod/conduit`, `0.9.0`) is licensed under Apache-2.0 (`LICENSE`).
+Conduit (`nomancry-inprod/conduit`, `1.0.0`) is licensed under Apache-2.0 (`LICENSE`).
 
 ## Local verification
 
