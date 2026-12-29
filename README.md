@@ -14,7 +14,7 @@
 
 ## Why Conduit?
 
-Conduit completes the core Nomancry production infrastructure triad alongside **`nc`** (language/runtime) and **[`strata`](https://github.com/nomancry-inprod/strata)** (multi-model database):
+Conduit completes the core Nomancry production infrastructure triad alongside **`nc`** (language/runtime) and **[`ncp-db`](https://github.com/nomancry-inprod/ncp-db)** (multi-model database):
 
 - **Compile-Time Delivery Guarantees (`linear struct DeliveryLease`)**: Leasing a job returns a linear token that NC's move-checker statically forces every worker path to consume via `conduit_ack`, `conduit_nack`, or `conduit_dead_letter`. Forgetting to acknowledge a job or double-acking a moved lease is rejected at compile time (`E219_USE_AFTER_MOVE`).
 - **All-in-One Async Primitives**:
