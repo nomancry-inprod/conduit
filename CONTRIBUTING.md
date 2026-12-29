@@ -1,6 +1,6 @@
-# Contributing to Conduit
+# Contributing to ncp-broker
 
-Conduit (`nomancry-inprod/conduit`, `1.0.0`) is licensed under Apache-2.0 (`LICENSE`).
+Conduit (`nomancry-inprod/ncp-broker`, `1.0.0`) is licensed under Apache-2.0 (`LICENSE`).
 
 ## Local verification
 

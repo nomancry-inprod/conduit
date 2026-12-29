@@ -1,5 +1,5 @@
 [package]
-name = "conduit"
+name = "ncp-broker"
 version = "1.0.0"
 entry = "src/main.nc"
 
