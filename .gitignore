@@ -5,3 +5,5 @@ conduit_data/
 *.c.tmp
 /tmp/
 .nc/
+
+.isurus-cache/
