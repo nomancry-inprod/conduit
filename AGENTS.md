@@ -1,6 +1,6 @@
 # AGENTS.md: Conduit
 
-Guidance for AI coding agents and contributors working in **`nomancry-inprod/conduit`**.
+Guidance for AI coding agents and contributors working in **`nomancry-inprod/ncp-broker`**.
 
 ## 1. Overview & Current Version
 

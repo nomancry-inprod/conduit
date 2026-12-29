@@ -9,7 +9,7 @@
 
 ## Reporting a vulnerability
 
-Use GitHub Security Advisories for `nomancry-inprod/conduit` to send a private report. Do not open public issues for security vulnerabilities.
+Use GitHub Security Advisories for `nomancry-inprod/ncp-broker` to send a private report. Do not open public issues for security vulnerabilities.
 
 ## Security model and boundaries
 
