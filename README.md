@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/brand/logo-y2k.png" width="280" alt="ncp-broker logo">
+</p>
+
 # ncp-broker
 
 **Version `1.0.0`** · **Zero-panic, capability-bounded, linear-lease durable message broker, job queue & cron scheduler written in pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry).**
