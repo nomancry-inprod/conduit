@@ -86,6 +86,24 @@ pub fn rest_after_tok(s: str, idx: i64) -> str {
     return ""
 }
 
+// Value of `<name> <value>` among the options after the job id. Stops at REASON,
+// whose free text may contain any word.
+pub fn option_after(cmd: str, name: str) -> str {
+    let mut ti: i64 = 2
+    while str_len(tok_at(cmd, ti)) > 0 && !str_eq(tok_at(cmd, ti), "REASON") {
+        if str_eq(tok_at(cmd, ti), name) {
+            return tok_at(cmd, ti + 1)
+        }
+        ti = ti + 1
+    }
+    return ""
+}
+
+pub fn settle_error_status(err: str) -> i64 {
+    if str_contains(err, "lease") { return 409 }
+    return 404
+}
+
 pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlExecResult
     uses [FS.Read, FS.Write, Clock]
 {
@@ -287,13 +305,13 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
 
     if str_eq(op, "ACK") {
         let jid: str = tok_at(cmd, 1)
-        let ar: res[ConduitBroker, str] = conduit_ack_by_id(b_in, tenant, "", jid)
+        let ar: res[ConduitBroker, str] = conduit_ack_delivery(b_in, tenant, "", jid, option_after(cmd, "WORKER"), parse_i64(option_after(cmd, "ATTEMPT")))
         match ar {
             Ok(nb) => {
                 let j: str = str_concat(str_concat("{\"ok\":true,\"acked\":", json_quote(jid)), "}")
                 return CqlExecResult { broker: nb, res: cql_ok(200, j) }
             }
-            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(404, e) },
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(settle_error_status(e), e) },
         }
     }
 
@@ -314,13 +332,13 @@ pub fn conduit_exec_cql(b_in: ConduitBroker, tenant: str, raw_cmd: str) -> CqlEx
                 ti = ti + 1
             }
         }
-        let nr: res[ConduitBroker, str] = conduit_nack_by_id(b_in, tenant, "", jid, reason, backoff_ms)
+        let nr: res[ConduitBroker, str] = conduit_nack_delivery(b_in, tenant, "", jid, reason, backoff_ms, option_after(cmd, "WORKER"), parse_i64(option_after(cmd, "ATTEMPT")))
         match nr {
             Ok(nb) => {
                 let j: str = str_concat(str_concat("{\"ok\":true,\"nacked\":", json_quote(jid)), "}")
                 return CqlExecResult { broker: nb, res: cql_ok(200, j) }
             }
-            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(404, e) },
+            Err(e) => return CqlExecResult { broker: b_in, res: cql_err(settle_error_status(e), e) },
         }
     }
 

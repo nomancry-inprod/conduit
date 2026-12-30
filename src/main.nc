@@ -654,6 +654,8 @@ pub fn test_rate_limiting_and_dlq_replay()
     let e3: EnqueueOutcome = conduit_enqueue(b, "mkt", "emails", "m3", 0, 1, "")
     b = e3.broker
 
+    // The limit counts per wall-clock second: start early in one so all three leases share it
+    while clock_now_ms() % 1000 > 300 { }
     let l1: LeaseOutcome = conduit_lease_open(b, "mkt", "emails", "w1", 5000)
     b = l1.broker
     assert(l1.info.found && !l1.info.throttled)
@@ -1456,4 +1458,179 @@ pub fn test_v10_full_soak_and_sdk_surface()
     assert(str_contains(exp, "\"version\":\"1.0.0\""))
     assert(conduit_stats(c.broker).done_jobs == 25)
     assert(conduit_verify_on_disk(c.broker).ok)
+}
+
+pub fn test_compaction_interrupted_before_wal_reset()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_midcompact_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    b = conduit_enqueue(b, "t", "q", "first", 0, 3, "k1").broker
+    b = conduit_enqueue(b, "t", "q", "second", 0, 3, "k2").broker
+    let old_wal: str = fs_read(b.wal_path).unwrap_or("")
+    assert(str_len(old_wal) > 0)
+    b = conduit_compact(b).unwrap_or(b)
+
+    // Crash after the snapshot was replaced and before the WAL was emptied
+    assert(fs_write_atomic(b.wal_path, old_wal).is_ok())
+    let mut r: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker("lost"))
+    assert(r.seq == 2)
+    assert(conduit_stats(r).ready_jobs == 2)
+    assert(conduit_verify_on_disk(r).ok)
+
+    // The recovered log must take new writes and still reopen
+    r = conduit_enqueue(r, "t", "q", "third", 0, 3, "k3").broker
+    let r2: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker("lost"))
+    assert(r2.seq == 3)
+    assert(conduit_stats(r2).ready_jobs == 3)
+    assert(conduit_verify_on_disk(r2).ok)
+
+    // Leftover frames that are not the ones in the snapshot are refused
+    let other_dir: str = str_concat(dir, "_other")
+    let mut o: ConduitBroker = conduit_open(other_dir).unwrap_or(conduit_empty_broker(other_dir))
+    o = conduit_enqueue(o, "t", "q", "forged", 0, 3, "").broker
+    let forged: str = fs_read(o.wal_path).unwrap_or("")
+    let c: ConduitBroker = conduit_compact(r2).unwrap_or(r2)
+    assert(fs_write_atomic(c.wal_path, forged).is_ok())
+    assert(conduit_open(dir).is_err())
+}
+
+pub fn test_truncated_snapshot_is_never_accepted()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_snapcheck_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    b = conduit_enqueue(b, "t", "q", "first", 0, 3, "").broker
+    b = conduit_enqueue(b, "t", "q", "second", 0, 3, "").broker
+    b = conduit_compact(b).unwrap_or(b)
+    let snap: str = fs_read(b.snap_path).unwrap_or("")
+    assert(snapshot_matches_broker(b, snap).is_ok())
+    assert(snapshot_matches_broker(b, str_slice(snap, 0, str_len(snap) - 20)).is_err())
+    // Cut right after the header, so what is left still parses
+    let header_end: i64 = find_char(snap, "\n", 0) + 1
+    assert(snapshot_matches_broker(b, str_slice(snap, 0, header_end)).is_err())
+}
+
+pub fn wait_ms(ms: i64)
+    uses [Clock]
+{
+    let until: i64 = clock_now_ms() + ms
+    while clock_now_ms() < until { }
+}
+
+pub fn test_stale_delivery_cannot_settle_job()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_stale_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    b = conduit_enqueue(b, "t", "q", "p", 0, 5, "").broker
+
+    // Never leased: nothing to settle
+    assert(conduit_ack_by_id(b, "t", "q", "job_1").is_err())
+    assert(conduit_nack_by_id(b, "t", "q", "job_1", "x", 0).is_err())
+
+    let l1: LeaseOutcome = conduit_lease_open(b, "t", "q", "w1", 1)
+    b = l1.broker
+    assert(l1.info.found)
+    wait_ms(5)
+    let l2: LeaseOutcome = conduit_lease_open(b, "t", "q", "w2", 60000)
+    b = l2.broker
+    assert(l2.info.found && l2.info.attempt == 2)
+
+    let seq_before: i64 = b.seq
+    assert(conduit_ack(b, conduit_lease_begin("t", l1.info)).is_err())
+    assert(conduit_nack(b, conduit_lease_begin("t", l1.info), "late", 0).is_err())
+    assert(conduit_dead_letter(b, conduit_lease_begin("t", l1.info), "late").is_err())
+    // The same worker name with an old attempt is stale too
+    assert(conduit_ack_delivery(b, "t", "q", "job_1", "w2", 1).is_err())
+    assert(b.seq == seq_before)
+
+    b = conduit_ack(b, conduit_lease_begin("t", l2.info)).unwrap_or(b)
+    assert(conduit_stats(b).done_jobs == 1)
+    let seq_done: i64 = b.seq
+
+    // Retrying the same ack succeeds without a second WAL frame; a stale one still fails
+    b = conduit_ack(b, conduit_lease_begin("t", l2.info)).unwrap_or(conduit_empty_broker("lost"))
+    assert(b.seq == seq_done && b.acked_total == 1)
+    assert(conduit_ack(b, conduit_lease_begin("t", l1.info)).is_err())
+    // A finished job cannot be brought back
+    assert(conduit_nack_by_id(b, "t", "q", "job_1", "x", 0).is_err())
+}
+
+pub fn test_settle_ownership_over_http_and_cql()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_own_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    b = conduit_enqueue(b, "default", "q", "a", 0, 5, "").broker
+    b = conduit_enqueue(b, "default", "q", "b", 0, 5, "").broker
+    b = conduit_lease_open(b, "default", "q", "w1", 60000).broker
+    b = conduit_lease_open(b, "default", "q", "w1", 60000).broker
+
+    let wrong: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/q/ack/job_1?worker=w2&attempt=1 HTTP/1.1\r\n\r\n")
+    assert(str_contains(wrong.response, "409 Conflict"))
+    let wrong_n: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/q/nack/job_1?worker=w1&attempt=9 HTTP/1.1\r\n\r\n")
+    assert(str_contains(wrong_n.response, "409 Conflict"))
+    let missing: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/q/ack/job_99 HTTP/1.1\r\n\r\n")
+    assert(str_contains(missing.response, "404"))
+    let right: HttpDispatchResult = conduit_http_dispatch(b, "POST /queues/q/ack/job_1?worker=w1&attempt=1 HTTP/1.1\r\n\r\n")
+    b = right.broker
+    assert(str_contains(right.response, "200 OK"))
+
+    let q_ack: CqlExecResult = conduit_exec_cql(b, "default", "ACK job_2 WORKER w2")
+    assert(q_ack.res.status == 409)
+    let q_nack: CqlExecResult = conduit_exec_cql(b, "default", "NACK job_2 WORKER w1 ATTEMPT 7 REASON x")
+    assert(q_nack.res.status == 409)
+    // Words inside REASON are text, not options; and the plain form keeps working
+    let q_reason: CqlExecResult = conduit_exec_cql(b, "default", "NACK job_2 REASON lost WORKER w2")
+    assert(q_reason.res.status == 200)
+    let q_plain: CqlExecResult = conduit_exec_cql(b, "default", "ACK job_2")
+    assert(q_plain.res.status == 200)
+}
+
+pub fn test_lease_expiry_on_last_attempt_dead_letters()
+    uses [FS.Read, FS.Write, Clock]
+{
+    let dir: str = str_concat("/tmp/conduit_test_poison_", i64_to_str(clock_now_ns()))
+    let mut b: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker(dir))
+    b = conduit_set_dlq_alert(b, "t", "q", "alerts").unwrap_or(b)
+    b = conduit_enqueue(b, "t", "q", "poison", 0, 2, "").broker
+    b = conduit_enqueue(b, "t", "q", "healthy", 0, 2, "").broker
+    let mut round: i64 = 0
+    while round < 2 {
+        let lo: LeaseOutcome = conduit_lease_open(b, "t", "q", "w", 1)
+        b = lo.broker
+        assert(str_eq(lo.info.job_id, "job_1") && lo.info.attempt == round + 1)
+        wait_ms(5)
+        round = round + 1
+    }
+    let next: LeaseOutcome = conduit_lease_open(b, "t", "q", "w", 60000)
+    b = next.broker
+    assert(str_eq(next.info.job_id, "job_2"))
+    assert(conduit_stats(b).dlq_jobs == 1)
+    assert(str_contains(conduit_dlq_list_json(b, "t", "q"), "lease_expired"))
+    assert(b.dlq_alerts_total == 1)
+    let r: ConduitBroker = conduit_open(dir).unwrap_or(conduit_empty_broker("lost"))
+    assert(conduit_stats(r).dlq_jobs == 1)
+}
+
+pub fn test_http_request_framing() {
+    let head: str = "POST /queues/q/enqueue HTTP/1.1\r\ncontent-length: 5\r\n\r\n"
+    assert(http_frame("POST /queues/q/enq").need_more)
+    assert(http_frame(head).need_more)
+    assert(http_frame(str_concat(head, "abc")).need_more)
+    let whole: HttpFrame = http_frame(str_concat(head, "abcde"))
+    assert(!whole.need_more && whole.err_status == 0 && whole.total_len == str_len(head) + 5)
+    // Bytes after the declared body do not become part of it
+    assert(http_frame(str_concat(head, "abcdeXYZ")).total_len == str_len(head) + 5)
+    let bare: HttpFrame = http_frame("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert(!bare.need_more && bare.err_status == 0)
+
+    assert(http_frame("POST / HTTP/1.1\r\n\r\nabc").err_status == 411)
+    assert(http_frame("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").err_status == 411)
+    assert(http_frame("POST / HTTP/1.1\r\nContent-Length: 5x\r\n\r\n").err_status == 400)
+    assert(http_frame("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n").err_status == 400)
+    assert(http_frame("POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n").err_status == 413)
+    assert(http_verify_bearer("GET / HTTP/1.1\r\nauthorization: Bearer tok\r\n\r\n", "tok"))
+    assert(!http_verify_bearer("GET / HTTP/1.1\r\nauthorization: Bearer TOK\r\n\r\n", "tok"))
 }

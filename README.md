@@ -39,7 +39,7 @@ Conduit completes the core Nomancry production infrastructure triad alongside **
 ## Quick Start
 
 ```bash
-# Type-check, verify capability policy, and run the 38-suite test harness
+# Type-check, verify capability policy, and run the 44-suite test harness
 nc check --manifest nc.toml
 nc test src/main.nc
 
@@ -99,7 +99,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 
 | Category | Command |
 | :--- | :--- |
-| **Work Queues & DAGs** | `ENQUEUE <queue> [PRIORITY <0-9>] [DELAY <ms>] [RETRIES <n>] [IDEM <key>] [DEPENDS_ON <id1,id2>] PAYLOAD <data>`, `DAG STATUS <queue> <job_id>`, `LEASE <queue> WORKER <id> [TTL <ms>]`, `EXTEND <queue> <job_id> WORKER <id> TTL <ms>`, `RATE LIMIT <queue> <per_sec>`, `ACK <job_id>`, `NACK <job_id> [BACKOFF <ms>] [REASON <text>]` |
+| **Work Queues & DAGs** | `ENQUEUE <queue> [PRIORITY <0-9>] [DELAY <ms>] [RETRIES <n>] [IDEM <key>] [DEPENDS_ON <id1,id2>] PAYLOAD <data>`, `DAG STATUS <queue> <job_id>`, `LEASE <queue> WORKER <id> [TTL <ms>]`, `EXTEND <queue> <job_id> WORKER <id> TTL <ms>`, `RATE LIMIT <queue> <per_sec>`, `ACK <job_id> [WORKER <id>] [ATTEMPT <n>]`, `NACK <job_id> [WORKER <id>] [ATTEMPT <n>] [BACKOFF <ms>] [REASON <text>]` |
 | **Dead-Letter Queue** | `DLQ LIST <queue>`, `DLQ REPLAY <queue> <job_id>`, `DLQ REPLAY <queue> ALL [LIMIT <n>]` |
 | **Pub/Sub Streams** | `PUBLISH <stream> <payload>`, `SUBSCRIBE <stream> GROUP <group> [LIMIT <n>]`, `COMMIT <stream> GROUP <group> OFFSET <n>` |
 | **Cron Scheduler** | `CRON ADD <name> EVERY <ms> QUEUE <queue> PAYLOAD <data>`, `CRON TICK` |
@@ -132,13 +132,20 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `POST /queues/<q>/lease` | Lease highest-priority ready job (`?worker=<id>&ttl_ms=30000`, `429` if throttled) |
 | `POST /queues/<q>/extend/<id>` | Extend active lease TTL by owning worker (`?worker=<id>&ttl_ms=30000`) |
 | `POST /queues/<q>/ratelimit` | Set durable per-queue rate limit (`?per_sec=<n>`, `0` = unlimited) |
-| `POST /queues/<q>/ack/<id>` | Acknowledge leased job |
-| `POST /queues/<q>/nack/<id>` | Nack job with exponential backoff or DLQ transition (`?backoff_ms=100&reason=...`) |
+| `POST /queues/<q>/ack/<id>` | Acknowledge leased job (`?worker=<id>&attempt=<n>`, `409` if that delivery no longer holds the lease) |
+| `POST /queues/<q>/nack/<id>` | Nack job with exponential backoff or DLQ transition (`?worker=<id>&attempt=<n>&backoff_ms=100&reason=...`, `409` as for ack) |
 | `GET /queues/<q>/dlq` | List dead-lettered jobs for queue |
 | `POST /queues/<q>/dlq/replay` | Batch replay DLQ jobs back to ready (`?limit=<n>`) |
 | `POST /streams/<s>/publish` | Append event to stream |
 | `GET /streams/<s>/read` | Read stream events for consumer group (`?group=<name>&limit=50`) |
 | `POST /cron/tick` | Fire all due cron schedules |
+
+### Delivery and request rules
+
+- Send `worker` and `attempt` from the lease response with every ack and nack. Without them the broker only checks that the job is leased, so a worker whose lease expired can still settle a job that another worker now holds.
+- Repeating an ack for a finished job succeeds and writes nothing.
+- A lease that expires on the job's last allowed attempt moves the job to the DLQ with reason `lease_expired` at the next `LEASE` on that queue.
+- Request bodies need `Content-Length` (`411` otherwise, chunked encoding included) and may be up to 1 MiB (`413`). A request that never arrives in full gets `408` and changes nothing.
 
 ## Architecture & Module Map
 
@@ -154,7 +161,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `src/client.nc` | `[FS.Read, FS.Write, Clock]` | Typed `ConduitClient` SDK and `client_outbox_relay` for Strata integration |
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server, constant-time Bearer Auth, `/replicate`, `/metrics` |
-| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 38-suite test harness |
+| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 44-suite test harness |
 
 ## Contributors & AI Agents
 
