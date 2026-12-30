@@ -1,0 +1,6 @@
+# Code-to-Doc Drift Map (code_path<TAB>doc_path)
+# Checked via nomancry-inprod/.github/scripts/check-doc-drift.sh
+src/server.nc	README.md
+src/log_codec.nc	docs/decisions/ADR-001-durable-wal-and-pure-nc-broker.md
+src/merkle.nc	GLOSSARY.md
+src/cluster.nc	GLOSSARY.md
