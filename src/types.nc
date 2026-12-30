@@ -9,6 +9,18 @@ import cluster
 // Forgetting to acknowledge a job or double-acking a moved lease is rejected
 // statically by `nc check`.
 
+// Compile-time Validated Types (Nomancry v4.1+) for CLI/network boundaries.
+pub type ListenPort = i64 where self >= 0 && self <= 65535
+pub type NonNegCount = i64 where self >= 0
+
+pub fn parse_listen_port(raw: str) -> res[ListenPort, str] {
+    return ListenPort.parse(untrusted(raw))
+}
+
+pub fn parse_non_neg_count(raw: str) -> res[NonNegCount, str] {
+    return NonNegCount.parse(untrusted(raw))
+}
+
 pub linear struct DeliveryLease {
     token: str,
 }
