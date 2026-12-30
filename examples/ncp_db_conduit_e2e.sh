@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Real Live End-to-End Integration Harness: Strata (DB) <-> Conduit (Broker v1.0.0)
-# Usage: bash examples/strata_conduit_e2e.sh <path-to-strata-bin> <path-to-conduit-bin>
+# Real Live End-to-End Integration Harness: ncp-db (DB) <-> Conduit (Broker v1.0.0)
+# Usage: bash examples/ncp_db_conduit_e2e.sh <path-to-ncp-db-bin> <path-to-conduit-bin>
 
-STRATA_BIN="${1:?usage: $0 <strata-bin> <conduit-bin>}"
-CONDUIT_BIN="${2:?usage: $0 <strata-bin> <conduit-bin>}"
+NCP_DB_BIN="${1:?usage: $0 <ncp-db-bin> <conduit-bin>}"
+CONDUIT_BIN="${2:?usage: $0 <ncp-db-bin> <conduit-bin>}"
 
-WORK_DIR="$(mktemp -d /tmp/strata_conduit_e2e.XXXXXX)"
-STRATA_DIR="$WORK_DIR/strata_data"
+WORK_DIR="$(mktemp -d /tmp/ncp_db_conduit_e2e.XXXXXX)"
+NCP_DB_DIR="$WORK_DIR/ncp_db_data"
 CONDUIT_DIR="$WORK_DIR/conduit_data"
 PORT="${CONDUIT_E2E_PORT:-17433}"
 AUTH_TOKEN="e2e-bearer-token-v07"
@@ -23,12 +23,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/7] Initializing Strata DB & writing transactional order + outbox ==="
-"$STRATA_BIN" init --dir "$STRATA_DIR" >/dev/null
-"$STRATA_BIN" exec --dir "$STRATA_DIR" --q 'PUT order:ORD-7001 {"order_id":"ORD-7001","amount":1499,"status":"pending"}' >/dev/null
-"$STRATA_BIN" exec --dir "$STRATA_DIR" --q 'PUT outbox:ORD-7001 {"order_id":"ORD-7001","amount":1499,"strata_seq":2}' >/dev/null
-OUTBOX_RAW="$("$STRATA_BIN" exec --dir "$STRATA_DIR" --q 'GET outbox:ORD-7001')"
-echo "Strata outbox read: $OUTBOX_RAW"
+echo "=== [1/7] Initializing ncp-db DB & writing transactional order + outbox ==="
+"$NCP_DB_BIN" init --dir "$NCP_DB_DIR" >/dev/null
+"$NCP_DB_BIN" exec --dir "$NCP_DB_DIR" --q 'PUT order:ORD-7001 {"order_id":"ORD-7001","amount":1499,"status":"pending"}' >/dev/null
+"$NCP_DB_BIN" exec --dir "$NCP_DB_DIR" --q 'PUT outbox:ORD-7001 {"order_id":"ORD-7001","amount":1499,"ncp_db_seq":2}' >/dev/null
+OUTBOX_RAW="$("$NCP_DB_BIN" exec --dir "$NCP_DB_DIR" --q 'GET outbox:ORD-7001')"
+echo "ncp-db outbox read: $OUTBOX_RAW"
 echo "$OUTBOX_RAW" | grep -q 'ORD-7001'
 
 echo "=== [2/7] Initializing Conduit v1.0.0 & configuring schema + tenant quota ==="
@@ -56,7 +56,7 @@ UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/st
 echo "Unauthenticated /stats HTTP status: $UNAUTH_CODE"
 [[ "$UNAUTH_CODE" == "401" ]]
 
-echo "=== [4/7] Relaying Strata outbox -> Conduit over live HTTP/1.1 + testing idempotency & 429 quota ==="
+echo "=== [4/7] Relaying ncp-db outbox -> Conduit over live HTTP/1.1 + testing idempotency & 429 quota ==="
 ORDER_JSON='{"order_id":"ORD-7001","amount":1499}'
 ENQ1="$(curl -fsS -X POST \
     -H "Authorization: Bearer $AUTH_TOKEN" \
@@ -65,7 +65,7 @@ ENQ1="$(curl -fsS -X POST \
 echo "Enqueue #1: $ENQ1"
 echo "$ENQ1" | grep -q '"deduplicated":false'
 
-# Idempotent retry of same Strata outbox record
+# Idempotent retry of same ncp-db outbox record
 ENQ_DUP="$(curl -fsS -X POST \
     -H "Authorization: Bearer $AUTH_TOKEN" \
     --data "$ORDER_JSON" \
@@ -99,7 +99,7 @@ echo "$LEASE" | grep -q 'ORD-7001'
 
 PROG="$(curl -fsS -X POST \
     -H "Authorization: Bearer $AUTH_TOKEN" \
-    --data "payment_captured_via_strata" \
+    --data "payment_captured_via_ncp_db" \
     "http://127.0.0.1:$PORT/queues/orders/progress/job_1?tenant=store_prod&worker=worker_fulfill&pct=75")"
 echo "Progress checkpoint: $PROG"
 echo "$PROG" | grep -q '"pct":75'
@@ -130,12 +130,12 @@ kill "$SERVER_PID" 2>/dev/null || true
 wait "$SERVER_PID" 2>/dev/null || true
 SERVER_PID=""
 
-echo "=== [7/7] Cryptographic BLAKE2b-256 Merkle WAL verification on BOTH Strata & Conduit ==="
-STRATA_VERIFY="$("$STRATA_BIN" verify --dir "$STRATA_DIR")"
+echo "=== [7/7] Cryptographic BLAKE2b-256 Merkle WAL verification on BOTH ncp-db & Conduit ==="
+NCP_DB_VERIFY="$("$NCP_DB_BIN" verify --dir "$NCP_DB_DIR")"
 CONDUIT_VERIFY="$("$CONDUIT_BIN" verify --dir "$CONDUIT_DIR")"
-echo "Strata  verify: $STRATA_VERIFY"
+echo "ncp-db  verify: $NCP_DB_VERIFY"
 echo "Conduit verify: $CONDUIT_VERIFY"
-echo "$STRATA_VERIFY" | grep -q '"ok":true'
+echo "$NCP_DB_VERIFY" | grep -q '"ok":true'
 echo "$CONDUIT_VERIFY" | grep -q '"ok":true'
 
-echo "=== E2E PASS: Strata <-> Conduit v1.0.0 Live Integration Verified! ==="
+echo "=== E2E PASS: ncp-db <-> Conduit v1.0.0 Live Integration Verified! ==="

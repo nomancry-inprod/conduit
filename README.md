@@ -23,7 +23,7 @@ Conduit completes the core Nomancry production infrastructure triad alongside **
   - **Persistent Cron Scheduler**: Register recurring schedules (`CRON ADD`) and dispatch due jobs atomically (`CRON TICK`).
 - **AEAD Encryption-at-Rest (`src/crypto_at_rest.nc`, `uses []`)**: `crypto_kdf` key derivation, Monocypher **XChaCha20-Poly1305 AEAD**, and **Keyed BLAKE2b-256 Encrypt-then-MAC** (`CENC1|<nonce>|<ct>|<mac>`) bound to `(tenant, queue, item_id)` context and verified in constant time (`ct_eq`) before decryption.
 - **Incremental WAL Replication & Cryptographic Integrity**: Every WAL frame chains `prev_hex -> leaf_hex = BLAKE2b-256(...)`, supporting `REPLICATE FROM <seq>`, `GET/POST /replicate` (`409 Conflict` on tamper or sequence gap), Merkle inclusion proofs (`PROOF <seq>`), torn-tail auto-repair, and atomic snapshot compaction (`fs_write_atomic`).
-- **Typed `.nc` Client SDK & Strata Outbox Relay (`src/client.nc`)**: Ergonomic `ConduitClient` wrapper plus `client_outbox_relay` for idempotent `outbox::<entity_id>::<strata_seq>` fan-out from `strata` transactions.
+- **Typed `.nc` Client SDK & ncp-db Outbox Relay (`src/client.nc`)**: Ergonomic `ConduitClient` wrapper plus `client_outbox_relay` for idempotent `outbox::<entity_id>::<ncp_db_seq>` fan-out from `ncp-db` transactions.
 - **Multi-Node Raft-Lite Consensus & Fencing (`src/cluster.nc`, `uses []`)**: Deterministic leader election with log up-to-date checks, majority quorum commit advancement (`(N/2)+1`), stale-leader split-brain step-down, and monotonically increasing fencing tokens (`--node-id`, `--peers`).
 - **Durable Workflow DAGs (`DEPENDS_ON`)**: Declare parent-child job dependencies (`DEPENDS_ON job_1,job_2`) persisted across WAL replay and snapshot compaction (`JDEP`); downstream tasks stay gated until every parent is `done` and expose live dependency/DLQ status (`DAG STATUS` / `GET /queues/<q>/dag/<id>`).
 - **Built-In Live Web Console (`GET /` & `GET /ui`)**: Zero-dependency dark-mode observability dashboard served directly from the native binary with auto-refreshing queue/cluster/Merkle telemetry, interactive ConduitQL runner, and Bearer token support.
@@ -32,7 +32,7 @@ Conduit completes the core Nomancry production infrastructure triad alongside **
 - **Durable Dead-Letter Alert Rules (`ALERT SET`/`LIST`, `POST /queues/<q>/alert`, `GET /alerts`)**: Automatically publish structured JSON alert events (`dlq_alert`) to a durable alert stream whenever a job transitions to `dlq` (via exhausted retries or `conduit_dead_letter`), persisted across WAL (`ALRT`) and snapshots (`ALRT`) with `conduit_dlq_alerts_total` telemetry, zero outbound `Net.Http` capability required.
 - **Stream Consumer Group Lag & Live Cluster Failover E2E (`LAG`, `GET /streams/<s>/lag`, `examples/cluster_failover_e2e.sh`)**: Inspect real-time consumer lag (`latest_offset - committed_offset`) per group and reproduce live 2-node replication, `409 Conflict` tamper rejection, identical BLAKE2b-256 Merkle roots, and Raft-lite term-2 failover.
 - **Per-Tenant Quotas & Backpressure (`QUOTA SET`/`GET`, `POST/GET /tenant/quota`)**: Enforce durable max-ready job caps per tenant (`TQUOTA` WAL / `TQUO` snapshots) across single and atomic batch enqueues with HTTP `429 Too Many Requests` backpressure and `conduit_quota_rejected_total` Prometheus telemetry (while preserving idempotent duplicate retries).
-- **Live Strata ↔ Conduit End-to-End Integration (`examples/strata_conduit_e2e.sh`)**: Reproducible end-to-end harness pairing real `strata` and `conduit` native binaries over live HTTP/1.1 Bearer Auth, schema validation, tenant quotas, priority leasing, progress checkpoints, audit streams, and dual BLAKE2b-256 Merkle WAL verification.
+- **Live ncp-db ↔ Conduit End-to-End Integration (`examples/ncp_db_conduit_e2e.sh`)**: Reproducible end-to-end harness pairing real `ncp-db` and `conduit` native binaries over live HTTP/1.1 Bearer Auth, schema validation, tenant quotas, priority leasing, progress checkpoints, audit streams, and dual BLAKE2b-256 Merkle WAL verification.
 - **Atomic Batch Enqueue, Worker Progress Checkpoints & Cancel/Purge**: Pre-validated all-or-nothing batch enqueue (`POST /queues/<q>/enqueue_batch`), durable worker progress checkpoints (`PROGRESS` / `GET /queues/<q>/job/<id>`, `JPRO` snapshots), single-job cancellation (`CANCEL`), and queue purge (`PURGE`).
 - **1.38 MB Zero-Dependency Native Binary**: Compiles via `nc` to a standalone ISO C99 executable with an embedded `.nc` library API, CLI, live HTTP/1.1 REST server + Web Console, constant-time Bearer Auth (`--auth-token`), and Prometheus `/metrics`.
 
@@ -91,7 +91,7 @@ if lr.info.found {
     c = client_ack(c, lease).unwrap_or(c)
 }
 
-// Transactional Outbox Relay (pairs with Strata MVCC seq)
+// Transactional Outbox Relay (pairs with ncp-db MVCC seq)
 let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream", "order_42", 7, "{\"status\":\"paid\"}")
 ```
 
@@ -151,7 +151,7 @@ let relay: OutboxRelayResult = client_outbox_relay(c, "dispatch", "audit_stream"
 | `src/cluster.nc` | `[]` (Pure) | Raft-lite leader election, majority quorum commit, split-brain step-down & fencing tokens |
 | `src/ui.nc` | `[]` (Pure) | Zero-dependency built-in HTML/CSS/JS live broker Web Console (`GET /`, `GET /ui`) |
 | `src/engine.nc` | `[FS.Read, FS.Write, Clock]` | Crash-safe WAL, replication, work queues, DLQ, streams, cron, AEAD, compaction, metrics |
-| `src/client.nc` | `[FS.Read, FS.Write, Clock]` | Typed `ConduitClient` SDK and `client_outbox_relay` for Strata integration |
+| `src/client.nc` | `[FS.Read, FS.Write, Clock]` | Typed `ConduitClient` SDK and `client_outbox_relay` for ncp-db integration |
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | Zero-dependency HTTP/1.1 TCP server, constant-time Bearer Auth, `/replicate`, `/metrics` |
 | `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, durable benchmark runner, and 38-suite test harness |
