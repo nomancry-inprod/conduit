@@ -8,7 +8,7 @@ import engine
 // Typed Embedded .nc Client SDK for Conduit.
 //
 // Provides ergonomic tenant-scoped queue, stream, cron, encryption-at-rest,
-// and transactional Outbox Relay helpers (for pairing with Strata).
+// and transactional Outbox Relay helpers (for pairing with ncp-db).
 
 pub struct ConduitClient {
     tenant: str,
@@ -157,20 +157,20 @@ pub fn client_commit_stream(c: ConduitClient, stream: str, group: str, offset: i
     return Err("unreachable")
 }
 
-// Transactional Outbox Relay helper (designed to pair with Strata MVCC seq):
+// Transactional Outbox Relay helper (designed to pair with ncp-db MVCC seq):
 // Idempotently enqueues a worker job AND publishes to an audit stream using
-// deterministic key `outbox::<entity_id>::<strata_seq>`.
+// deterministic key `outbox::<entity_id>::<ncp_db_seq>`.
 pub fn client_outbox_relay(
     c: ConduitClient,
     queue: str,
     stream: str,
     entity_id: str,
-    strata_seq: i64,
+    ncp_db_seq: i64,
     payload: str
 ) -> OutboxRelayResult
     uses [FS.Read, FS.Write, Clock]
 {
-    let idem: str = str_concat(str_concat("outbox::", entity_id), str_concat("::", i64_to_str(strata_seq)))
+    let idem: str = str_concat(str_concat("outbox::", entity_id), str_concat("::", i64_to_str(ncp_db_seq)))
     let enq: EnqueueOutcome = conduit_enqueue(c.broker, c.tenant, queue, payload, 0, 5, idem)
     if str_len(enq.err) > 0 {
         return OutboxRelayResult {

@@ -1201,7 +1201,7 @@ pub fn test_v07_http_tenant_quota_and_429_backpressure()
     assert(str_contains(met.response, "conduit_quota_rejected_total 1"))
 }
 
-pub fn test_end_to_end_strata_outbox_dag_aead_pipeline()
+pub fn test_end_to_end_ncp_db_outbox_dag_aead_pipeline()
     uses [FS.Read, FS.Write, Clock]
 {
     let dir: str = str_concat("/tmp/conduit_test_e2e_pipe_", i64_to_str(clock_now_ns()))
@@ -1211,7 +1211,7 @@ pub fn test_end_to_end_strata_outbox_dag_aead_pipeline()
     cli = client_set_tenant_quota(cli, 10).unwrap_or(cli)
     cli = client_set_schema(cli, "orders", "order_id,amount").unwrap_or(cli)
 
-    // 2. Relay a Strata MVCC outbox record (seq=42) -> enqueues job + publishes audit stream
+    // 2. Relay a ncp-db MVCC outbox record (seq=42) -> enqueues job + publishes audit stream
     let pay: str = "{\"order_id\":\"ORD-7001\",\"amount\":1499}"
     let r1: OutboxRelayResult = client_outbox_relay(cli, "orders", "audit", "ORD-7001", 42, pay)
     cli = r1.client
@@ -1219,7 +1219,7 @@ pub fn test_end_to_end_strata_outbox_dag_aead_pipeline()
     assert(!r1.deduplicated)
     assert(r1.stream_offset == 1)
 
-    // 3. Duplicate relay of same Strata seq=42 deduplicates cleanly
+    // 3. Duplicate relay of same ncp-db seq=42 deduplicates cleanly
     let r2: OutboxRelayResult = client_outbox_relay(cli, "orders", "audit", "ORD-7001", 42, pay)
     cli = r2.client
     assert(r2.deduplicated)
