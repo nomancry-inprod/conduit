@@ -179,8 +179,16 @@ pub fn main() -> i64
 
     if str_eq(cmd, "serve") {
         let host: str = cli_flag("--host").unwrap_or("127.0.0.1")
-        let port: i64 = parse_i64(cli_flag("--port").unwrap_or("7433"))
-        let max_reqs: i64 = parse_i64(cli_flag("--max-reqs").unwrap_or("0"))
+        let mut port: i64 = 7433
+        match parse_listen_port(cli_flag("--port").unwrap_or("7433")) {
+            Ok(p) => { port = p.raw() }
+            Err(e) => { print(str_concat("error: invalid --port: ", e)) return 1 }
+        }
+        let mut max_reqs: i64 = 0
+        match parse_non_neg_count(cli_flag("--max-reqs").unwrap_or("0")) {
+            Ok(c) => { max_reqs = c.raw() }
+            Err(e) => { print(str_concat("error: invalid --max-reqs: ", e)) return 1 }
+        }
         let auth_token: str = cli_flag("--auth-token").unwrap_or("")
         let node_id: str = cli_flag("--node-id").unwrap_or("node-1")
         let peers_csv: str = cli_flag("--peers").unwrap_or("")
@@ -1633,4 +1641,37 @@ pub fn test_http_request_framing() {
     assert(http_frame("POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n").err_status == 413)
     assert(http_verify_bearer("GET / HTTP/1.1\r\nauthorization: Bearer tok\r\n\r\n", "tok"))
     assert(!http_verify_bearer("GET / HTTP/1.1\r\nauthorization: Bearer TOK\r\n\r\n", "tok"))
+}
+
+pub fn test_conduit_validated_cli_boundaries() {
+    let fixed: ListenPort = ListenPort(7433)
+    assert_eq(fixed.raw(), 7433)
+    match parse_listen_port("0") {
+        Ok(p) => assert_eq(p.raw(), 0),
+        Err(_) => assert(false),
+    }
+    match parse_listen_port("65535") {
+        Ok(p) => assert_eq(p.raw(), 65535),
+        Err(_) => assert(false),
+    }
+    match parse_listen_port("-1") {
+        Ok(_) => assert(false),
+        Err(_) => assert(true),
+    }
+    match parse_listen_port("65536") {
+        Ok(_) => assert(false),
+        Err(_) => assert(true),
+    }
+    match parse_listen_port("secret-bad-port-sentinel") {
+        Ok(_) => assert(false),
+        Err(msg) => assert(!str_contains(msg, "secret-bad-port-sentinel")),
+    }
+    match parse_non_neg_count("0") {
+        Ok(c) => assert_eq(c.raw(), 0),
+        Err(_) => assert(false),
+    }
+    match parse_non_neg_count("-1") {
+        Ok(_) => assert(false),
+        Err(_) => assert(true),
+    }
 }
