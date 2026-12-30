@@ -939,6 +939,40 @@ pub fn load_snapshot_buf(b_in: ConduitBroker, buf: str) -> res[ConduitBroker, st
     return Ok(b)
 }
 
+// Compaction replaces the snapshot and then empties the WAL. A crash between the two
+// leaves a WAL whose frames the snapshot already holds. Returns the byte length of those
+// frames (0 when there are none), after checking that they hash to the snapshot's root.
+pub fn wal_len_covered_by_snapshot(wbuf: str, snap_seq: i64, snap_root: str) -> res[i64, str] {
+    let wlen: i64 = str_len(wbuf)
+    let mut pos: i64 = 0
+    let mut leaves: str = ""
+    let mut last_seq: i64 = 0
+    let mut last_leaf: str = ""
+    let mut scanning: bool = true
+    while pos < wlen && scanning {
+        let dec: LogDecodeResult = log_decode_frame(wbuf, pos)
+        if !dec.ok || dec.frame.seq > snap_seq {
+            scanning = false
+        } else {
+            let f: LogFrame = dec.frame
+            if last_seq > 0 && (f.seq != last_seq + 1 || !ct_eq(f.prev_hex, last_leaf)) {
+                return Err("WAL integrity error: broken chain in compacted frames")
+            }
+            leaves = nl_append(leaves, f.leaf_hex)
+            last_seq = f.seq
+            last_leaf = f.leaf_hex
+            pos = f.end_pos
+        }
+    }
+    if pos == 0 {
+        return Ok(0)
+    }
+    if last_seq != snap_seq || !ct_eq(conduit_merkle_root(leaves), snap_root) {
+        return Err("WAL integrity error: compacted frames do not match snapshot root")
+    }
+    return Ok(pos)
+}
+
 pub fn conduit_open(dir: str) -> res[ConduitBroker, str]
     uses [FS.Read, FS.Write, Clock]
 {
@@ -975,6 +1009,12 @@ pub fn conduit_open(dir: str) -> res[ConduitBroker, str]
                 let wlen: i64 = str_len(wbuf)
                 let mut pos: i64 = 0
                 let mut stop: bool = false
+                let covered: res[i64, str] = wal_len_covered_by_snapshot(wbuf, b.base_seq, b.base_root)
+                match covered {
+                    Err(e) => return Err(e),
+                    Ok(clen) => { pos = clen }
+                }
+                let covered_len: i64 = pos
                 while pos < wlen && !stop {
                     let dec: LogDecodeResult = log_decode_frame(wbuf, pos)
                     if !dec.ok {
@@ -997,6 +1037,15 @@ pub fn conduit_open(dir: str) -> res[ConduitBroker, str]
                         pos = f.end_pos
                         b.wal_valid_len = pos
                     }
+                }
+                if covered_len > 0 {
+                    let rest: str = str_slice(wbuf, covered_len, wlen)
+                    let ww: res[i64, str] = fs_write_atomic(b.wal_path, rest)
+                    match ww {
+                        Err(e) => return Err(str_concat("failed to finish interrupted compaction: ", e)),
+                        Ok(_) => {}
+                    }
+                    b.wal_valid_len = pos - covered_len
                 }
             }
             Err(e) => return Err(str_concat("WAL read failed: ", e)),
@@ -1279,7 +1328,17 @@ pub fn conduit_lease_open(
                     let not_expired: bool = exp_at <= 0 || exp_at > now_ms
                     let is_ready: bool = str_eq(st, "ready") && avail <= now_ms && deps_ok && not_expired
                     let is_expired_lease: bool = str_eq(st, "leased") && luntil > 0 && luntil <= now_ms
-                    if is_ready || is_expired_lease {
+                    let exhausted: bool = is_expired_lease && job_field_attempt(rec) >= job_field_max_retries(rec)
+                    if exhausted {
+                        // The worker died on its last allowed attempt, so nobody will nack this job.
+                        let dead_jid: str = str_slice(jkey, plen, str_len(jkey))
+                        let dr: res[ConduitBroker, str] = append_op(b, "DLQ", t, queue, dead_jid, "", "lease_expired")
+                        match dr {
+                            Ok(nb) => { b = conduit_emit_dlq_alert(nb, t, queue, dead_jid, "lease_expired") }
+                            Err(_) => return LeaseOutcome { broker: b, info: empty_lease_info() },
+                        }
+                    }
+                    if (is_ready || is_expired_lease) && !exhausted {
                         let pri: i64 = b.job_priorities.get(jkey).unwrap_or(5)
                         if pri > best_pri {
                             best_pri = pri
@@ -1928,19 +1987,45 @@ pub fn conduit_job_inspect_json(b: ConduitBroker, tenant: str, queue: str, job_i
     return "{\"ok\":false,\"error\":\"unreachable\"}"
 }
 
-pub fn pack_lease_token(tenant: str, queue: str, job_id: str) -> str {
+// `worker` and `attempt` identify one delivery. An empty worker or attempt 0 means the
+// caller did not say which delivery it holds, so only the job's state is checked.
+pub fn pack_lease_token(tenant: str, queue: str, job_id: str, worker: str, attempt: i64) -> str {
     let mut s: str = norm_tenant(tenant)
     s = str_concat(s, "|")
     s = str_concat(s, queue)
     s = str_concat(s, "|")
     s = str_concat(s, job_id)
+    s = str_concat(s, "|")
+    s = str_concat(s, worker)
+    s = str_concat(s, "|")
+    s = str_concat(s, i64_to_str(attempt))
     return s
 }
 
 pub fn conduit_lease_begin(tenant: str, info: LeaseInfo) -> DeliveryLease {
     return DeliveryLease {
-        token: pack_lease_token(tenant, info.queue, info.job_id),
+        token: pack_lease_token(tenant, info.queue, info.job_id, info.worker_id, info.attempt),
     }
+}
+
+pub fn lease_token_holds_job(tok: str, rec: str) -> bool {
+    let worker: str = field_at(tok, "|", 3)
+    let attempt: i64 = parse_i64(field_at(tok, "|", 4))
+    if str_len(worker) > 0 && !ct_eq(worker, job_field_worker(rec)) {
+        return false
+    }
+    return attempt <= 0 || attempt == job_field_attempt(rec)
+}
+
+// Ok only while the delivery in `tok` still holds the lease on `rec`.
+pub fn check_lease_held(tok: str, rec: str) -> res[bool, str] {
+    if !str_eq(job_field_state(rec), "leased") {
+        return Err("job is not currently leased")
+    }
+    if !lease_token_holds_job(tok, rec) {
+        return Err("lease lost: job is leased by a different delivery")
+    }
+    return Ok(true)
 }
 
 pub fn conduit_ack(b_in: ConduitBroker, lease: DeliveryLease) -> res[ConduitBroker, str]
@@ -1950,11 +2035,22 @@ pub fn conduit_ack(b_in: ConduitBroker, lease: DeliveryLease) -> res[ConduitBrok
     let t: str = field_at(tok, "|", 0)
     let q: str = field_at(tok, "|", 1)
     let jid: str = field_at(tok, "|", 2)
-    let jkey: str = scoped_job_key(t, q, jid)
-    if b_in.jobs.get(jkey).is_none() {
-        return Err("job not found")
+    let rec_opt: opt[str] = b_in.jobs.get(scoped_job_key(t, q, jid))
+    match rec_opt {
+        None => return Err("job not found"),
+        Some(rec) => {
+            // A worker that lost the response retries its ack; that must not fail or count twice.
+            if str_eq(job_field_state(rec), "done") && lease_token_holds_job(tok, rec) {
+                return Ok(b_in)
+            }
+            let held: res[bool, str] = check_lease_held(tok, rec)
+            match held {
+                Err(e) => return Err(e),
+                Ok(_) => return append_op(b_in, "ACK", t, q, jid, "", ""),
+            }
+        }
     }
-    return append_op(b_in, "ACK", t, q, jid, "", "")
+    return Err("unreachable")
 }
 
 pub fn conduit_nack(
@@ -1974,6 +2070,11 @@ pub fn conduit_nack(
     match rec_opt {
         None => return Err("job not found"),
         Some(rec) => {
+            let held: res[bool, str] = check_lease_held(tok, rec)
+            match held {
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
             let att: i64 = job_field_attempt(rec)
             let max_r: i64 = job_field_max_retries(rec)
             let now_ms: i64 = clock_now_ms()
@@ -2011,9 +2112,16 @@ pub fn conduit_dead_letter(b_in: ConduitBroker, lease: DeliveryLease, reason: st
     let t: str = field_at(tok, "|", 0)
     let q: str = field_at(tok, "|", 1)
     let jid: str = field_at(tok, "|", 2)
-    let jkey: str = scoped_job_key(t, q, jid)
-    if b_in.jobs.get(jkey).is_none() {
-        return Err("job not found")
+    let rec_opt: opt[str] = b_in.jobs.get(scoped_job_key(t, q, jid))
+    match rec_opt {
+        None => return Err("job not found"),
+        Some(rec) => {
+            let held: res[bool, str] = check_lease_held(tok, rec)
+            match held {
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
     }
     let clean_reason: str = str_replace(reason, "|", "/")
     let dr: res[ConduitBroker, str] = append_op(b_in, "DLQ", t, q, jid, "", clean_reason)
@@ -2044,6 +2152,19 @@ pub fn find_job_queue(b: ConduitBroker, tenant: str, job_id: str) -> str {
 pub fn conduit_ack_by_id(b_in: ConduitBroker, tenant: str, queue_hint: str, job_id: str) -> res[ConduitBroker, str]
     uses [FS.Read, FS.Write, Clock]
 {
+    return conduit_ack_delivery(b_in, tenant, queue_hint, job_id, "", 0)
+}
+
+pub fn conduit_ack_delivery(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue_hint: str,
+    job_id: str,
+    worker: str,
+    attempt: i64
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
     let mut q: str = queue_hint
     if str_len(q) == 0 {
         q = find_job_queue(b_in, tenant, job_id)
@@ -2052,7 +2173,7 @@ pub fn conduit_ack_by_id(b_in: ConduitBroker, tenant: str, queue_hint: str, job_
         return Err("job not found")
     }
     let lease: DeliveryLease = DeliveryLease {
-        token: pack_lease_token(tenant, q, job_id),
+        token: pack_lease_token(tenant, q, job_id, worker, attempt),
     }
     return conduit_ack(b_in, lease)
 }
@@ -2067,6 +2188,21 @@ pub fn conduit_nack_by_id(
 ) -> res[ConduitBroker, str]
     uses [FS.Read, FS.Write, Clock]
 {
+    return conduit_nack_delivery(b_in, tenant, queue_hint, job_id, reason, base_backoff_ms, "", 0)
+}
+
+pub fn conduit_nack_delivery(
+    b_in: ConduitBroker,
+    tenant: str,
+    queue_hint: str,
+    job_id: str,
+    reason: str,
+    base_backoff_ms: i64,
+    worker: str,
+    attempt: i64
+) -> res[ConduitBroker, str]
+    uses [FS.Read, FS.Write, Clock]
+{
     let mut q: str = queue_hint
     if str_len(q) == 0 {
         q = find_job_queue(b_in, tenant, job_id)
@@ -2075,7 +2211,7 @@ pub fn conduit_nack_by_id(
         return Err("job not found")
     }
     let lease: DeliveryLease = DeliveryLease {
-        token: pack_lease_token(tenant, q, job_id),
+        token: pack_lease_token(tenant, q, job_id, worker, attempt),
     }
     return conduit_nack(b_in, lease, reason, base_backoff_ms)
 }
@@ -2418,6 +2554,26 @@ pub fn conduit_verify_on_disk(b: ConduitBroker) -> VerifyResult
     return VerifyResult { ok: false, checked_frames: 0, merkle_root: "", err: "unreachable" }
 }
 
+pub fn snapshot_matches_broker(b: ConduitBroker, snap: str) -> res[bool, str] {
+    let loaded: res[ConduitBroker, str] = load_snapshot_buf(conduit_empty_broker(b.dir), snap)
+    match loaded {
+        Err(e) => return Err(e),
+        Ok(r) => {
+            if r.seq != b.seq || r.next_job_num != b.next_job_num {
+                return Err("sequence mismatch")
+            }
+            if !str_eq(r.job_ids_nl, b.job_ids_nl) || !str_eq(r.idem_keys_nl, b.idem_keys_nl) {
+                return Err("job or idempotency keys differ")
+            }
+            if !str_eq(r.stream_names_nl, b.stream_names_nl) || !str_eq(r.group_keys_nl, b.group_keys_nl) || !str_eq(r.cron_names_nl, b.cron_names_nl) {
+                return Err("stream, group or cron keys differ")
+            }
+            return Ok(true)
+        }
+    }
+    return Err("unreachable")
+}
+
 pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
     uses [FS.Read, FS.Write]
 {
@@ -2569,23 +2725,30 @@ pub fn conduit_compact(b_in: ConduitBroker) -> res[ConduitBroker, str]
         dai = dai + 1
     }
 
+    // The WAL is the only other copy of this data: prove the snapshot loads before dropping it.
+    let check: res[bool, str] = snapshot_matches_broker(b, snap)
+    match check {
+        Err(e) => return Err(str_concat("snapshot verification failed, WAL kept: ", e)),
+        Ok(_) => {}
+    }
+
     let ws: res[i64, str] = fs_write_atomic(b.snap_path, snap)
     match ws {
         Err(e) => return Err(str_concat("snapshot write failed: ", e)),
         Ok(_) => {
+            b.base_seq = b.seq
+            b.base_root = root
+            b.last_leaf = root
+            b.leaves_nl = ""
+            b.wal_valid_len = 0
+            // The snapshot is durable now, so a failed reset must not fail the compaction:
+            // marking the tail torn makes the next append empty the WAL before it writes.
             let ww: res[i64, str] = fs_write_atomic(b.wal_path, "")
             match ww {
-                Err(e) => return Err(str_concat("WAL reset failed: ", e)),
-                Ok(_) => {
-                    b.base_seq = b.seq
-                    b.base_root = root
-                    b.last_leaf = root
-                    b.leaves_nl = ""
-                    b.torn_tail = false
-                    b.wal_valid_len = 0
-                    return Ok(b)
-                }
+                Err(_) => { b.torn_tail = true }
+                Ok(_) => { b.torn_tail = false }
             }
+            return Ok(b)
         }
     }
     return Err("unreachable")

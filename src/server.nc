@@ -16,21 +16,51 @@ pub struct HttpDispatchResult {
     response: str,
 }
 
-pub fn http_extract_body(raw_req: str) -> str {
+// Offset of the first body byte, or -1 while the blank line ending the headers is missing.
+pub fn http_body_start(raw_req: str) -> i64 {
     let n: i64 = str_len(raw_req)
     let mut i: i64 = 0
     while i + 3 < n {
         if str_eq(str_slice(raw_req, i, i + 4), "\r\n\r\n") {
-            return str_slice(raw_req, i + 4, n)
+            return i + 4
         }
         i = i + 1
     }
-    return ""
+    return -1
+}
+
+pub fn http_extract_body(raw_req: str) -> str {
+    let start: i64 = http_body_start(raw_req)
+    if start < 0 {
+        return ""
+    }
+    return str_slice(raw_req, start, str_len(raw_req))
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let n: i64 = str_len(s)
+    let mut out: str = ""
+    let mut i: i64 = 0
+    while i < n {
+        let ch: str = str_slice(s, i, i + 1)
+        let k: i64 = find_char("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch, 0)
+        if k >= 0 {
+            out = str_concat(out, str_slice("abcdefghijklmnopqrstuvwxyz", k, k + 1))
+        } else {
+            out = str_concat(out, ch)
+        }
+        i = i + 1
+    }
+    return out
 }
 
 pub fn http_resp(status: i64, content_type: str, body: str) -> str {
     let mut reason: str = http_status_reason(status)
     if status == 409 { reason = "Conflict" }
+    if status == 408 { reason = "Request Timeout" }
+    if status == 411 { reason = "Length Required" }
+    if status == 413 { reason = "Content Too Large" }
+    if status == 431 { reason = "Request Header Fields Too Large" }
     if status == 429 { reason = "Too Many Requests" }
     if status == 503 { reason = "Service Unavailable" }
     let mut r: str = "HTTP/1.1 "
@@ -89,7 +119,8 @@ pub fn extract_query_param(raw_path: str, key: str, fallback: str) -> str {
 }
 
 pub fn http_extract_header(raw_req: str, header_name: str) -> str {
-    let prefix: str = str_concat(header_name, ":")
+    // Field names are case-insensitive (RFC 9110 5.1); some clients send them in lower case.
+    let prefix: str = ascii_lower(str_concat(header_name, ":"))
     let plen: i64 = str_len(prefix)
     let n: i64 = str_len(raw_req)
     let mut pos: i64 = 0
@@ -101,7 +132,7 @@ pub fn http_extract_header(raw_req: str, header_name: str) -> str {
         if str_len(line) == 0 {
             return ""
         }
-        if str_len(line) >= plen && str_eq(str_slice(line, 0, plen), prefix) {
+        if str_len(line) >= plen && str_eq(ascii_lower(str_slice(line, 0, plen)), prefix) {
             return str_trim(str_slice(line, plen, str_len(line)))
         }
         if eol < 0 { return "" }
@@ -479,10 +510,10 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
 
         if str_starts_with(action, "ack/") && str_eq(method, "POST") {
             let jid: str = str_slice(action, 4, str_len(action))
-            let ar: res[ConduitBroker, str] = conduit_ack_by_id(b_in, tenant, queue, jid)
+            let ar: res[ConduitBroker, str] = conduit_ack_delivery(b_in, tenant, queue, jid, extract_query_param(raw_path, "worker", ""), parse_i64(extract_query_param(raw_path, "attempt", "0")))
             match ar {
                 Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"acked\":", json_quote(jid)), "}")) },
-                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(404, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(settle_error_status(e), str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
             }
         }
 
@@ -490,10 +521,10 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
             let jid: str = str_slice(action, 5, str_len(action))
             let backoff: i64 = parse_i64(extract_query_param(raw_path, "backoff_ms", "100"))
             let reason: str = extract_query_param(raw_path, "reason", "http_nack")
-            let nr: res[ConduitBroker, str] = conduit_nack_by_id(b_in, tenant, queue, jid, reason, backoff)
+            let nr: res[ConduitBroker, str] = conduit_nack_delivery(b_in, tenant, queue, jid, reason, backoff, extract_query_param(raw_path, "worker", ""), parse_i64(extract_query_param(raw_path, "attempt", "0")))
             match nr {
                 Ok(nb) => return HttpDispatchResult { broker: nb, response: http_json_resp(200, str_concat(str_concat("{\"ok\":true,\"nacked\":", json_quote(jid)), "}")) },
-                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(404, str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
+                Err(e) => return HttpDispatchResult { broker: b_in, response: http_json_resp(settle_error_status(e), str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(e)), "}")) },
             }
         }
     }
@@ -539,6 +570,90 @@ pub fn conduit_http_dispatch_auth(b_in: ConduitBroker, raw_req: str, auth_token:
     }
 }
 
+pub struct HttpFrame {
+    need_more: bool,
+    total_len: i64,
+    err_status: i64,
+    err: str,
+}
+
+pub struct HttpReadResult {
+    raw_req: str,
+    err_resp: str,
+}
+
+pub fn http_max_header_bytes() -> i64 { return 65536 }
+pub fn http_max_body_bytes() -> i64 { return 1048576 }
+
+pub fn http_frame_err(status: i64, err: str) -> HttpFrame {
+    return HttpFrame { need_more: false, total_len: 0, err_status: status, err: err }
+}
+
+// Decides from the bytes received so far whether `buf` holds one whole request.
+pub fn http_frame(buf: str) -> HttpFrame {
+    let n: i64 = str_len(buf)
+    let body_start: i64 = http_body_start(buf)
+    if body_start < 0 {
+        if n >= http_max_header_bytes() {
+            return http_frame_err(431, "request headers too large")
+        }
+        return HttpFrame { need_more: true, total_len: 0, err_status: 0, err: "" }
+    }
+    let head: str = str_slice(buf, 0, body_start)
+    if str_len(http_extract_header(head, "Transfer-Encoding")) > 0 {
+        return http_frame_err(411, "chunked bodies are not supported; send Content-Length")
+    }
+    let cl_s: str = http_extract_header(head, "Content-Length")
+    if str_len(cl_s) == 0 {
+        if n > body_start {
+            return http_frame_err(411, "body without Content-Length")
+        }
+        return HttpFrame { need_more: false, total_len: body_start, err_status: 0, err: "" }
+    }
+    let cl: i64 = parse_i64(cl_s)
+    if cl < 0 || !str_eq(i64_to_str(cl), cl_s) {
+        return http_frame_err(400, "invalid Content-Length")
+    }
+    if cl > http_max_body_bytes() {
+        return http_frame_err(413, "request body too large")
+    }
+    return HttpFrame { need_more: n < body_start + cl, total_len: body_start + cl, err_status: 0, err: "" }
+}
+
+pub fn http_error_body(err: str) -> str {
+    return str_concat(str_concat("{\"ok\":false,\"error\":", json_quote(err)), "}")
+}
+
+// TCP may deliver a request in any number of pieces, so read until it is whole. A request
+// that never completes is refused: running it would store a truncated payload as if valid.
+pub fn http_read_request(fd: i64, timeout_ms: i64) -> HttpReadResult
+    uses [Clock, Net.Listen]
+{
+    let deadline: i64 = clock_now_ms() + timeout_ms
+    let mut buf: str = ""
+    let mut reading: bool = true
+    while reading {
+        let chunk: str = reactor_recv_nb(fd, 65536)
+        if str_len(chunk) == 0 {
+            reading = false
+        } else {
+            buf = str_concat(buf, chunk)
+            let fr: HttpFrame = http_frame(buf)
+            if fr.err_status > 0 {
+                return HttpReadResult { raw_req: "", err_resp: http_json_resp(fr.err_status, http_error_body(fr.err)) }
+            }
+            if !fr.need_more {
+                return HttpReadResult { raw_req: str_slice(buf, 0, fr.total_len), err_resp: "" }
+            }
+            if clock_now_ms() >= deadline { reading = false }
+        }
+    }
+    if str_len(buf) == 0 {
+        return HttpReadResult { raw_req: "", err_resp: "" }
+    }
+    return HttpReadResult { raw_req: "", err_resp: http_json_resp(408, http_error_body("incomplete request")) }
+}
+
 pub fn conduit_serve(b_in: ConduitBroker, host: str, port: i64, max_reqs: i64, timeout_ms: i64, auth_token: str) -> res[i64, str]
     uses [IO, FS.Read, FS.Write, Clock, Net.Listen]
 {
@@ -555,7 +670,12 @@ pub fn conduit_serve(b_in: ConduitBroker, host: str, port: i64, max_reqs: i64, t
         let cli_fd: i64 = tcp_accept_timeout(listen_fd, timeout_ms)
         if cli_fd >= 0 {
             let _rc: i64 = http_set_sock_timeouts(cli_fd, timeout_ms, timeout_ms)
-            let raw_req: str = reactor_recv_nb(cli_fd, 65536)
+            let rr: HttpReadResult = http_read_request(cli_fd, timeout_ms)
+            let raw_req: str = rr.raw_req
+            if str_len(rr.err_resp) > 0 {
+                let _we: res[i64, str] = tcp_write_all_timeout(cli_fd, rr.err_resp, timeout_ms)
+                served = served + 1
+            }
             if str_len(raw_req) > 0 {
                 let disp: HttpDispatchResult = conduit_http_dispatch_auth(b, raw_req, auth_token)
                 b = disp.broker

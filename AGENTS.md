@@ -9,7 +9,7 @@ Guidance for AI coding agents and contributors working in **`nomancry-inprod/ncp
 - **Entry Point**: `src/main.nc`
 - **Language**: Pure [NC (Nomancry)](https://github.com/nomancry-inprod/nomancry) (`.nc`), compiled to a standalone ISO C99 native binary with zero external runtime dependencies.
 - **Role**: Zero-panic, capability-bounded, linear-lease durable message broker, job queue, pub/sub stream store, workflow DAG coordinator, and persistent cron scheduler.
-- **Test Harness**: 20 `pub fn test_*` suites in `src/main.nc`.
+- **Test Harness**: 44 `pub fn test_*` suites in `src/main.nc`.
 
 ## 2. Core Architectural Invariants & Capability Boundaries
 
@@ -32,7 +32,7 @@ allow_hosts = ["127.0.0.1", "localhost"]
 - **Cryptographic Integrity (`src/merkle.nc`, `src/log_codec.nc`)**:
   - Every WAL frame chains `prev_hex -> leaf_hex = BLAKE2b-256(...)` with length-prefixed encoding.
   - Merkle inclusion proofs and verification use constant-time comparison (`ct_eq`).
-  - Torn tails are detected on open and repaired safely; compaction writes `snapshot.conduit` atomically (`fs_write_atomic`).
+  - Torn tails are detected on open and repaired safely; compaction checks that the snapshot loads, writes `snapshot.conduit` atomically (`fs_write_atomic`), then empties the WAL. `conduit_open` finishes a compaction that crashed between those two writes.
 - **AEAD Encryption-at-Rest (`src/crypto_at_rest.nc`, `uses []`)**:
   - Uses `crypto_kdf` key derivation, XChaCha20-Poly1305 AEAD, and keyed BLAKE2b-256 Encrypt-then-MAC (`CENC1|<nonce>|<ct>|<mac>`) bound to `(tenant, queue, item_id)` context.
   - Tags must be verified in constant time before decryption.
@@ -70,7 +70,7 @@ allow_hosts = ["127.0.0.1", "localhost"]
 | `src/client.nc` | `[FS.Read, FS.Write, Clock]` | Typed `ConduitClient` SDK, encrypted enqueue/decrypt, DAG helpers, `client_outbox_relay` |
 | `src/cql.nc` | `[FS.Read, FS.Write, Clock]` | ConduitQL parser and command dispatcher |
 | `src/server.nc` | `[IO, FS.Read, FS.Write, Clock, Net.Listen]` | HTTP/1.1 TCP server, route dispatch, constant-time Bearer auth, `/replicate`, `/metrics`, Web Console |
-| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, benchmark runner, and 20-suite `nc test` harness |
+| `src/main.nc` | `[IO, FS.Read, FS.Write, Clock, CLI, Net.Listen]` | CLI entry point, benchmark runner, and 44-suite `nc test` harness |
 
 ## 4. Local Verification Commands
 
@@ -80,7 +80,7 @@ Run these before merging code changes (when the `nc` compiler is installed):
 # Type-check and enforce nc.toml capability policy
 nc check --manifest nc.toml
 
-# Run all 20 verification test suites
+# Run all 44 verification test suites
 nc test src/main.nc
 
 # Build standalone native release binary
