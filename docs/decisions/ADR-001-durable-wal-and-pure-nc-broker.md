@@ -23,4 +23,4 @@ Build `ncp-broker` (`v1.0.0`) as a pure-`.nc` daemon on `:7433` using a durable 
 
 - **Positive:** First daemon in the stack to reach `v1.0.0` stability with zero `FFI`, deterministic replay, and built-in cluster failover.
 - **Negative / Trade-offs:** Higher storage overhead than ephemeral brokers due to durable WAL and Merkle metadata.
-- **Follow-up / Verification:** Verified on `nc v0.0.41` via `nc check`, `nc test`, and `nc build --release`.
+- **Follow-up / Verification:** Verified on `nc v0.0.44` via `nc check`, `nc test`, and `nc build --release`.
